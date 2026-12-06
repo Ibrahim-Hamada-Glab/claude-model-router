@@ -23,6 +23,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from route import load_config, plan_info, pool_ok, quota_remaining, record_score, section  # noqa: E402
 
 TIMEOUT_SECONDS = 900
+BUILD_TIMEOUT_SECONDS = 1200
+BUILD_OUTPUT_CHARS = 3000
 MAX_DIFF_CHARS = 200_000
 MAX_FIX_ROUNDS = 2
 READ_ONLY_TOOLS = "Read,Grep,Glob"
@@ -177,6 +179,40 @@ def first_pass(prompt, repo, plan, info, cfg):
     return run_claude(prompt, repo, claude_model), f"claude / {claude_model}"
 
 
+def run_build(command, repo):
+    """(passed, output tail). Runs the plan's build command in the repo/worktree."""
+    try:
+        result = subprocess.run(command, shell=True, capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", timeout=BUILD_TIMEOUT_SECONDS, cwd=repo)
+    except subprocess.TimeoutExpired:
+        return False, f"build timed out after {BUILD_TIMEOUT_SECONDS}s"
+    return result.returncode == 0, (result.stdout + result.stderr)[-BUILD_OUTPUT_CHARS:]
+
+
+def build_gate(plan, info, repo, base, round_number, cfg):
+    """None when the build passes (or the plan names no build); otherwise a BUILD_FAIL result.
+    A failed build counts as a fix round; it is scored only when no rounds are left."""
+    if not info["build"]:
+        print("warning: plan names no build command; build gate skipped", file=sys.stderr)
+        return None
+    passed, output = run_build(info["build"], repo)
+    print(f"build ({info['build']}): {'passed' if passed else 'FAILED'}")
+    if passed:
+        return None
+    files, lines = diff_size(base, repo)
+    plan.with_name(plan.stem + ".review.md").write_text(
+        f"# Review of {plan.name} (round {round_number})\n\nBuild failed: `{info['build']}`\n\n"
+        f"```\n{output}\n```\n", encoding="utf-8", newline="")
+    print(output)
+    if round_number >= MAX_FIX_ROUNDS and info["model"]:
+        print(record_score(plan, "fail", round_number, 0, cfg, files, lines,
+                           {"reviewer": "build", "checklist_not_met": 1}))
+    else:
+        print(f"BUILD_FAIL on round {round_number}: fix the build, then review again with --round {round_number + 1}")
+    return {"verdict": "BUILD_FAIL", "bugs": 0, "files": files, "lines": lines, "reviewer": "build",
+            "first_confirmed": f"build failed: {info['build']}"}
+
+
 # ---------- main flow ----------
 
 def run_review(plan, base, round_number):
@@ -190,6 +226,9 @@ def run_review(plan, base, round_number):
     diff = git(["diff", "--stat", "--patch", f"{base}...HEAD", "--", ".", ":(exclude).plans"], repo)
     if not diff.strip():
         sys.exit(f"no changes between {base} and HEAD")
+    build_failure = build_gate(plan, info, repo, base, round_number, cfg)
+    if build_failure:
+        return build_failure
     if len(diff) > MAX_DIFF_CHARS:
         diff = diff[:MAX_DIFF_CHARS] + "\n(diff truncated; files past the limit were not reviewed)"
 

@@ -21,18 +21,20 @@ improves over time. A dashboard app shows where your quota goes and which model 
 ```
  you: "plan it: <task>"        Claude writes .plans/<task>.md with an Effort block (size, risk, work, tags)
  you: "approved"           ->  pipeline starts in the background
+                               0. doctor    claude signed in and usable, base ref, free worktree (agy issues only warn)
                                1. route     pick model by size + risk, past scores, quota left
                                2. worktree  ../<repo>-<task> on branch ai/<task>, plan + confirmed learnings copied in
-                               3. implement routed model runs headless (agy or claude) and commits
-                               4. review    scope check -> reviewer from the OTHER model family -> Claude verifier
+                               3. implement routed model runs headless (agy or claude) and commits;
+                                            sign-in/quota/permission failures are not scored: retry on the fallback
+                               4. review    build gate -> scope check -> reviewer from the OTHER model family -> verifier
                                5. score     result, fix rounds, confirmed bugs, time, tokens -> scores.jsonl
  you: merge the branch, or "fix" / "escalate"
 ```
 
 | Piece | What it does |
 |---|---|
-| `route.py` | Picks the implementer, writes a `## Routing` section into the plan, records scores, prints stats, writes a quick HTML report |
-| `review.py` | Free scope check, independent first-pass review, verifier pass, automatic scoring |
+| `route.py` | Picks the implementer, writes a `## Routing` section into the plan, records scores, prints stats, writes a quick HTML report, runs `doctor` pre-flight checks |
+| `review.py` | Build gate, free scope check, independent first-pass review, verifier pass, automatic scoring |
 | `pipeline.py` | Hands-off run: route, worktree, headless implementer, review, score, learning record |
 | `route-task` skill | Tells Claude when and how to run the scripts (`run`, `route`, `review`, `router stats`) |
 | `dashboard/` | .NET 10 API + Angular 22 app (Docker) with usage insights |
@@ -45,7 +47,8 @@ improves over time. A dashboard app shows where your quota goes and which model 
 - Optional: Docker (dashboard), .NET 10 SDK and Node 24 (dashboard development)
 
 The plan format comes from a `handoff-plan` skill (plan with Goal, Base, Files, Reuse, Steps, Effort, Done checklist).
-Any plan file with a `## Effort` block and a Done checklist works.
+Any plan file with a `## Effort` block and a Done checklist works. Add `- Build: <command>` to the Effort block so the
+build gate knows what to run (otherwise the first backticked build command in the plan is used).
 
 ## Install
 
@@ -90,6 +93,7 @@ python plugins/model-router/scripts/pipeline.py .plans/<task>.md --base main [--
 python plugins/model-router/scripts/route.py route .plans/<task>.md
 python plugins/model-router/scripts/review.py .plans/<task>.md --base main --round 0
 python plugins/model-router/scripts/route.py stats
+python plugins/model-router/scripts/route.py doctor --repo . --base main --task <task>
 ```
 
 ## Routing rules
@@ -111,6 +115,8 @@ Default routes:
 
 ## Review and scoring
 
+- **Build gate** (free): the plan's build command runs first. A failed build is a fix round (`BUILD_FAIL`) and no
+  review tokens are spent.
 - **Scope check** (free): files changed outside the plan's Files list are flagged.
 - **First pass**: a fresh headless reviewer with no conversation context, from the other model family than the
   implementer (Gemini in read-only `agy --mode plan` for Claude-written code, Claude Opus for Gemini-written code).
@@ -118,6 +124,8 @@ Default routes:
   repo and its sibling repos.
 - **Verifier**: a headless Claude tries to disprove each finding against the real code; only confirmed findings count.
 - **Score** = `1 - 0.25 x fix rounds - 0.1 x confirmed bugs` (fail = 0), recorded on PASS or after the last fix round.
+- **Not scored**: setup failures (sign-in expired, quota, permission denials, CLI missing). The pipeline resets the
+  worktree and retries once on the fallback target, so a broken environment never lowers a model's score.
 
 ## Configuration
 

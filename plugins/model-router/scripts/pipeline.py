@@ -1,29 +1,34 @@
-"""Hands-off run of an approved plan: route, worktree, headless implementer, independent review, score.
+"""Hands-off run of an approved plan: doctor, route, worktree, headless implementer, build, review, score.
 
 Usage: pipeline.py <plan.md> --base <ref> [--dry-run]
 
-Creates ../<repo>-<task> on branch <branchPrefix><task> from <base>, copies the plan into its .plans/,
-runs the routed model headless there (it must commit its work), records time and tokens, then runs
-review.py round 0. --dry-run stops after creating the worktree and printing the implementer command.
+Runs pre-flight checks (route.py doctor), creates ../<repo>-<task> on branch <branchPrefix><task> from <base>,
+copies the plan (plus confirmed past learnings) into its .plans/, and runs the routed model headless there
+(it must commit its work). Setup failures (sign-in, quota, permission denials, missing CLI) are not scored:
+the run is reset and retried once on the size's fallback target. Then review.py round 0 builds and reviews.
+--dry-run stops after creating the worktree and printing the implementer command.
 Merging the branch back is left to the user.
 """
 import argparse
 import json
-import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from review import executable, git, run_review  # noqa: E402
-from route import load_config, plan_info, record_score, route_plan, set_routing_fields  # noqa: E402
+from review import git, run_review  # noqa: E402
+from route import doctor, load_config, plan_info, record_score, route_plan, set_routing_fields  # noqa: E402
 
 PLANS_EXCLUDE = ".plans/"
 LEARN = Path.home() / ".claude" / "hooks" / "learn.py"
 LEARNINGS_HEADER = "## Learnings from past tasks"
 WORK_TO_TYPE = {"bugfix": "bugfix", "refactor": "refactor", "feature": "feature", "boilerplate": "feature"}
 FIELD_LIMIT = 200
+AUTH_MARKERS = ("oauth", "not logged in", "login required", "please log in", "please sign in", "unauthenticated",
+                "unauthorized", "invalid api key", "authentication failed", "authentication_error")
+QUOTA_MARKERS = ("quota", "rate limit", "rate_limit", "resource_exhausted", "usage limit", "limit reached",
+                 "too many requests", "overloaded")
 
 
 def learn(*args):
@@ -65,16 +70,58 @@ def ensure_plans_excluded(repo):
             f.write(("" if current.endswith("\n") or not current else "\n") + PLANS_EXCLUDE + "\n")
 
 
-def run_stats(stdout):
-    """(seconds, tokens, response text) from agy or claude --output-format json."""
+def implementer_argv(cfg, target, prompt):
+    """Headless command for a target, or None when its CLI is not installed."""
+    argv = [part.format(model=target["model"], prompt=prompt) for part in cfg["headless"][target["cli"]]]
+    found = shutil.which(argv[0])
+    return [found, *argv[1:]] if found else None
+
+
+def run_implementer(cfg, argv, worktree):
+    """Run the model; returns a dict with returncode, output, timing and the parsed JSON (if any)."""
     try:
-        data = json.loads(stdout)
+        result = subprocess.run(argv, cwd=worktree, capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", timeout=cfg["pipeline"]["timeoutSeconds"])
+    except subprocess.TimeoutExpired:
+        return {"timeout": True}
+    try:
+        data = json.loads(result.stdout)
     except json.JSONDecodeError:
-        return None, None, stdout[-2000:]
-    seconds = data.get("duration_seconds") or (data.get("duration_ms") or 0) / 1000 or None
+        data = {}
     usage = data.get("usage") or {}
-    tokens = usage.get("total_tokens") or (usage.get("input_tokens", 0) + usage.get("output_tokens", 0)) or None
-    return seconds, tokens, str(data.get("response") or data.get("result") or "")
+    return {
+        "timeout": False,
+        "returncode": result.returncode,
+        "stderr": result.stderr.strip(),
+        "response": str(data.get("response") or data.get("result") or result.stdout[-2000:]),
+        "data": data,
+        "seconds": data.get("duration_seconds") or (data.get("duration_ms") or 0) / 1000 or None,
+        "tokens": usage.get("total_tokens") or (usage.get("input_tokens", 0) + usage.get("output_tokens", 0)) or None,
+    }
+
+
+def setup_failure(run, commits):
+    """Why a failed run is the environment's fault (not scored), or None for a genuine model failure."""
+    if run["returncode"] == 0 and commits > 0:
+        return None
+    text = (run["stderr"] + "\n" + run["response"]).lower()
+    if any(marker in text for marker in AUTH_MARKERS):
+        return "sign-in"
+    if any(marker in text for marker in QUOTA_MARKERS):
+        return "quota"
+    if commits == 0 and (run["data"].get("denied_actions") or run["data"].get("permission_denials")):
+        return "permission denied"
+    return None
+
+
+def reset_worktree(worktree, base):
+    """Discard a failed attempt in the pipeline's own worktree (ignored .plans/ is kept)."""
+    git(["reset", "--hard", base], worktree)
+    git(["clean", "-fd"], worktree)
+
+
+def last_line(run):
+    return (run["stderr"] or run["response"].strip() or "no output").splitlines()[-1][:FIELD_LIMIT]
 
 
 def main():
@@ -92,12 +139,16 @@ def main():
     task = plan.stem
     worktree = repo.parent / f"{repo.name}-{task}"
     branch = cfg["pipeline"]["branchPrefix"] + task
-    if worktree.exists():
-        sys.exit(f"worktree folder already exists: {worktree}")
+
+    errors, warnings = doctor(cfg, repo, args.base, task, live=not args.dry_run)
+    for message in warnings:
+        print(f"doctor warning: {message}")
+    if errors:
+        sys.exit("doctor failed, nothing started:\n" + "\n".join(f"  - {e}" for e in errors))
 
     routed = route_plan(plan, cfg)
-    target = routed["target"]
-    print(f"routed {routed['size']}: {target['cli']} / {target['model']} ({'; '.join(routed['reasons'])})")
+    print(f"routed {routed['size']}: {routed['target']['cli']} / {routed['target']['model']} "
+          f"({'; '.join(routed['reasons'])})")
 
     ensure_plans_excluded(repo)
     git(["worktree", "add", str(worktree), "-b", branch, args.base], repo)
@@ -107,36 +158,55 @@ def main():
     info = plan_info(worktree_plan.read_text(encoding="utf-8-sig"))
     add_recalled_learnings(repo, worktree_plan, info["tags"])
     approach = f"route {routed['size']} ({'; '.join(routed['reasons'])})"
-
     prompt = cfg["pipeline"]["prompt"].format(plan=f".plans/{plan.name}")
-    argv = [part.format(model=target["model"], prompt=prompt) for part in cfg["headless"][target["cli"]]]
-    argv[0] = executable(argv[0])
     print(f"worktree: {worktree} (branch {branch})")
-    print("implementer: " + " ".join(argv))
+
+    fallback = cfg["routes"][routed["size"]][-1]
+    attempts = [routed["target"]] + ([fallback] if fallback != routed["target"] else [])
     if args.dry_run:
+        argv = implementer_argv(cfg, attempts[0], prompt)
+        print("implementer: " + (" ".join(argv) if argv else f"{attempts[0]['cli']} not installed"))
         print("dry run: stopped before starting the model")
         return
 
-    try:
-        result = subprocess.run(argv, cwd=worktree, capture_output=True, text=True, encoding="utf-8",
-                                timeout=cfg["pipeline"]["timeoutSeconds"])
-    except subprocess.TimeoutExpired:
-        print(record_score(worktree_plan, "fail", 0, 0, cfg))
-        record_learning(repo, info, "failure", "none", f"{target['model']} timed out after "
-                        f"{cfg['pipeline']['timeoutSeconds']}s on this plan", approach)
-        sys.exit(f"implementer timed out after {cfg['pipeline']['timeoutSeconds']}s; worktree kept at {worktree}")
-    seconds, tokens, response = run_stats(result.stdout)
-    set_routing_fields(worktree_plan, {"Duration": round(seconds) if seconds else "-", "Tokens": tokens or "-"})
-
-    commits = int(git(["rev-list", "--count", f"{args.base}..HEAD"], worktree).strip())
-    if result.returncode != 0 or commits == 0:
-        print(record_score(worktree_plan, "fail", 0, 0, cfg))
-        output_lines = (result.stderr.strip() or response.strip() or "no output").splitlines()
-        record_learning(repo, info, "failure", "none",
-                        f"{target['model']} exited {result.returncode} with {commits} commits: {output_lines[-1]}",
-                        approach)
-        sys.exit(f"implementer failed (exit {result.returncode}, {commits} commits); worktree kept at {worktree}\n"
-                 f"{result.stderr.strip()[-800:]}\n{response[-800:]}")
+    setup_problems = []
+    for number, target in enumerate(attempts):
+        if number:
+            reset_worktree(worktree, args.base)
+            set_routing_fields(worktree_plan, {"CLI": target["cli"], "Model": target["model"],
+                                               "Route kind": f"{info['route_kind'] or 'primary'}+setup-fallback"})
+            info = plan_info(worktree_plan.read_text(encoding="utf-8-sig"))
+            print(f"retrying on fallback: {target['cli']} / {target['model']}")
+        argv = implementer_argv(cfg, target, prompt)
+        if not argv:
+            setup_problems.append(f"{target['cli']}: CLI not installed")
+            continue
+        print("implementer: " + " ".join(argv))
+        run = run_implementer(cfg, argv, worktree)
+        if run["timeout"]:
+            print(record_score(worktree_plan, "fail", 0, 0, cfg))
+            record_learning(repo, info, "failure", "none", f"{target['model']} timed out after "
+                            f"{cfg['pipeline']['timeoutSeconds']}s on this plan", approach)
+            sys.exit(f"implementer timed out after {cfg['pipeline']['timeoutSeconds']}s; worktree kept at {worktree}")
+        set_routing_fields(worktree_plan, {"Duration": round(run["seconds"]) if run["seconds"] else "-",
+                                           "Tokens": run["tokens"] or "-"})
+        commits = int(git(["rev-list", "--count", f"{args.base}..HEAD"], worktree).strip())
+        problem = setup_failure(run, commits)
+        if problem:
+            setup_problems.append(f"{target['cli']} / {target['model']}: {problem} ({last_line(run)})")
+            print(f"setup failure, not scored: {setup_problems[-1]}")
+            continue
+        if run["returncode"] != 0 or commits == 0:
+            print(record_score(worktree_plan, "fail", 0, 0, cfg))
+            record_learning(repo, info, "failure", "none",
+                            f"{target['model']} exited {run['returncode']} with {commits} commits: {last_line(run)}",
+                            approach)
+            sys.exit(f"implementer failed (exit {run['returncode']}, {commits} commits); worktree kept at {worktree}\n"
+                     f"{run['stderr'][-800:]}\n{run['response'][-800:]}")
+        break
+    else:
+        sys.exit("no implementer could run (nothing scored):\n" + "\n".join(f"  - {p}" for p in setup_problems)
+                 + f"\nworktree kept at {worktree}")
 
     review = run_review(worktree_plan, args.base, 0)
     verdict = review["verdict"]

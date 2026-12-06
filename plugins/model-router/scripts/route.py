@@ -5,6 +5,7 @@ Usage:
   route.py record <plan.md> --result pass|fail --rounds N --bugs N [--files N --lines N]
   route.py stats                             scores per size/model/work, time/tokens, planner calibration
   route.py dashboard                         write dashboard.html to the data folder
+  route.py doctor [--repo R --base REF --task T] [--no-live]   pre-flight checks (exit 1 on errors)
 
 Config and scores live in ~/.claude/plugins/data/model-router/. routing.json there overrides the plugin's
 defaults key by key (copied on first run).
@@ -12,6 +13,7 @@ defaults key by key (copied on first run).
 import argparse
 import html
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -26,6 +28,9 @@ SCORES = DATA / "scores.jsonl"
 DASHBOARD = DATA / "dashboard.html"
 DEFAULT_CONFIG = Path(__file__).resolve().parent.parent / "routing.json"
 ROUTING_HEADER = "## Routing"
+BUILD_RE = re.compile(r"`((?:dotnet (?:build|publish)|npx tsc|npx ng build|ng build|npm run build|"
+                      r"mvn [\w -]*package|gradle\w* build|cargo build|go build)[^`]*)`")
+LIVE_CHECK_PROMPT = "Reply with the single word OK."
 EFFORT_HEADER = "## Effort"
 
 
@@ -83,7 +88,17 @@ def plan_info(text):
         "tokens": number(field(routing, "Tokens")),
         "route_kind": field_line(routing, "Route kind"),
         "routed_at": field_line(routing, "Routed at"),
+        "build": build_command(text, effort),
     }
+
+
+def build_command(text, effort):
+    """'- Build:' line in the Effort block, else the first backticked build command anywhere in the plan."""
+    explicit = field_line(effort, "Build")
+    if explicit:
+        return explicit
+    m = BUILD_RE.search(text)
+    return m.group(1).strip() if m else None
 
 
 def repo_name(plan):
@@ -361,6 +376,83 @@ table{{border-collapse:collapse;min-width:560px}}th,td{{padding:4px 10px;border-
     print(DASHBOARD)
 
 
+def check_claude(live):
+    """Errors for the claude CLI used by reviews and the Claude fallback."""
+    if not shutil.which("claude"):
+        return ["claude CLI not found on PATH"]
+    status = subprocess.run(["claude", "auth", "status"], capture_output=True, text=True, timeout=60)
+    try:
+        logged_in = json.loads(status.stdout).get("loggedIn")
+    except json.JSONDecodeError:
+        logged_in = False
+    if not logged_in:
+        return ["claude is not signed in (run: claude auth login)"]
+    if live:
+        env = dict(os.environ, CLAUDE_CODE_REVIEW_ACTIVE="1")
+        try:
+            result = subprocess.run(["claude", "-p", "--model", "haiku", LIVE_CHECK_PROMPT], capture_output=True,
+                                    text=True, encoding="utf-8", timeout=180, env=env)
+        except subprocess.TimeoutExpired:
+            return ["claude live check timed out"]
+        if result.returncode != 0 or "OK" not in result.stdout:
+            detail = (result.stderr or result.stdout).strip().splitlines()[-1:] or ["no output"]
+            return [f"claude session is not usable (sign in again: claude auth login): {detail[0][:200]}"]
+    return []
+
+
+def check_agy(cfg):
+    """Warnings only: without agy the router falls back to Claude Code."""
+    if not shutil.which("agy"):
+        return ["agy CLI not found: agy targets will be skipped (Claude Code fallback)"]
+    pools = quota_remaining(cfg)
+    if not pools:
+        return ["agy usage returned no quota (not signed in?): agy targets will be skipped"]
+    low = [f"{pool} {pct:.0f}%" for pool, pct in pools.items() if pct < cfg["quota"]["minRemainingPct"]]
+    return [f"agy quota below {cfg['quota']['minRemainingPct']}%: {', '.join(low)} (falls back)"] if low else []
+
+
+def check_git(cfg, repo, base, task):
+    errors = []
+    if not repo:
+        return errors
+    repo = Path(repo)
+    def ok(*args):
+        return subprocess.run(["git", *args], capture_output=True, text=True, cwd=repo).returncode == 0
+    if not ok("rev-parse", "--show-toplevel"):
+        return [f"{repo} is not a git repository"]
+    if base and not ok("rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"):
+        errors.append(f"base ref '{base}' does not exist")
+    if task:
+        top = Path(subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True,
+                                  cwd=repo).stdout.strip())
+        worktree = top.parent / f"{top.name}-{task}"
+        branch = cfg["pipeline"]["branchPrefix"] + task
+        if worktree.exists():
+            errors.append(f"worktree folder already exists: {worktree}")
+        if ok("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"):
+            errors.append(f"branch {branch} already exists")
+    return errors
+
+
+def doctor(cfg, repo=None, base=None, task=None, live=True):
+    """(errors, warnings) for a pipeline run. Errors must block it; warnings only change routing."""
+    errors = check_claude(live) + check_git(cfg, repo, base, task)
+    warnings = check_agy(cfg)
+    if not (Path.home() / ".claude" / "hooks" / "learn.py").exists():
+        warnings.append("learn.py not found: learnings are not recalled or recorded")
+    return errors, warnings
+
+
+def cmd_doctor(args, cfg):
+    errors, warnings = doctor(cfg, args.repo, args.base, args.task, not args.no_live)
+    for message in errors:
+        print(f"ERROR   {message}")
+    for message in warnings:
+        print(f"WARNING {message}")
+    print("doctor: " + ("failed" if errors else "ok"))
+    sys.exit(1 if errors else 0)
+
+
 def cmd_route(args, cfg):
     routed = route_plan(args.plan, cfg, args.escalate)
     print(f"{routed['size']}: {routed['target']['cli']} / {routed['target']['model']} ({'; '.join(routed['reasons'])})")
@@ -386,8 +478,14 @@ def main():
     record.add_argument("--lines", type=int)
     sub.add_parser("stats")
     sub.add_parser("dashboard")
+    check = sub.add_parser("doctor")
+    check.add_argument("--repo")
+    check.add_argument("--base")
+    check.add_argument("--task")
+    check.add_argument("--no-live", action="store_true", help="skip the tiny live claude call")
     args = parser.parse_args()
-    handlers = {"route": cmd_route, "record": cmd_record, "stats": cmd_stats, "dashboard": cmd_dashboard}
+    handlers = {"route": cmd_route, "record": cmd_record, "stats": cmd_stats, "dashboard": cmd_dashboard,
+                "doctor": cmd_doctor}
     handlers[args.cmd](args, load_config())
 
 
