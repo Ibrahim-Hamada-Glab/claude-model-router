@@ -189,6 +189,16 @@ def run_build(command, repo):
     return result.returncode == 0, (result.stdout + result.stderr)[-BUILD_OUTPUT_CHARS:]
 
 
+def original_plan_build(plan, repo):
+    """Build command from the main repo's copy of the plan when reviewing a pipeline worktree, so an implementer
+    editing its own (git-ignored) plan copy cannot change what the build gate runs."""
+    common = Path(git(["rev-parse", "--path-format=absolute", "--git-common-dir"], repo).strip())
+    original = common.parent / ".plans" / plan.name
+    if original.resolve() == plan.resolve() or not original.is_file():
+        return None
+    return plan_info(original.read_text(encoding="utf-8-sig"))["build"]
+
+
 def build_gate(plan, info, repo, base, round_number, cfg):
     """None when the build passes (or the plan names no build); otherwise a BUILD_FAIL result.
     A failed build counts as a fix round; it is scored only when no rounds are left."""
@@ -226,6 +236,7 @@ def run_review(plan, base, round_number):
     diff = git(["diff", "--stat", "--patch", f"{base}...HEAD", "--", ".", ":(exclude).plans"], repo)
     if not diff.strip():
         sys.exit(f"no changes between {base} and HEAD")
+    info["build"] = original_plan_build(plan, repo) or info["build"]
     build_failure = build_gate(plan, info, repo, base, round_number, cfg)
     if build_failure:
         return build_failure

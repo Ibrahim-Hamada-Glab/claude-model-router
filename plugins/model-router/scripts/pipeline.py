@@ -11,6 +11,7 @@ Merging the branch back is left to the user.
 """
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -18,11 +19,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from review import git, run_review  # noqa: E402
-from route import doctor, load_config, plan_info, record_score, route_plan, set_routing_fields  # noqa: E402
+from route import LEARNINGS_HEADER, doctor, load_config, plan_info, record_score, route_plan, set_routing_fields  # noqa: E402
 
 PLANS_EXCLUDE = ".plans/"
 LEARN = Path.home() / ".claude" / "hooks" / "learn.py"
-LEARNINGS_HEADER = "## Learnings from past tasks"
 WORK_TO_TYPE = {"bugfix": "bugfix", "refactor": "refactor", "feature": "feature", "boilerplate": "feature"}
 FIELD_LIMIT = 200
 AUTH_MARKERS = ("oauth", "not logged in", "login required", "please log in", "please sign in", "unauthenticated",
@@ -73,7 +73,7 @@ def ensure_plans_excluded(repo):
 def implementer_argv(cfg, target, prompt):
     """Headless command for a target, or None when its CLI is not installed."""
     argv = [part.format(model=target["model"], prompt=prompt) for part in cfg["headless"][target["cli"]]]
-    found = shutil.which(argv[0])
+    found = shutil.which(os.environ.get(f"{argv[0].upper()}_BIN", argv[0]))
     return [found, *argv[1:]] if found else None
 
 
@@ -104,7 +104,7 @@ def setup_failure(run, commits):
     """Why a failed run is the environment's fault (not scored), or None for a genuine model failure."""
     if run["returncode"] == 0 and commits > 0:
         return None
-    text = (run["stderr"] + "\n" + run["response"]).lower()
+    text = error_text(run).lower()
     if any(marker in text for marker in AUTH_MARKERS):
         return "sign-in"
     if any(marker in text for marker in QUOTA_MARKERS):
@@ -112,6 +112,16 @@ def setup_failure(run, commits):
     if commits == 0 and (run["data"].get("denied_actions") or run["data"].get("permission_denials")):
         return "permission denied"
     return None
+
+
+def error_text(run):
+    """CLI error output only (stderr and structured error fields), never the model's own reply,
+    so task wording such as "rate limit" or "unauthorized" cannot look like a setup failure."""
+    data = run["data"]
+    parts = [run["stderr"], str(data.get("error") or "")]
+    if data.get("is_error") or (data.get("status") and data.get("status") != "SUCCESS"):
+        parts.append(str(data.get("subtype") or data.get("status") or ""))
+    return "\n".join(p for p in parts if p)
 
 
 def reset_worktree(worktree, base):

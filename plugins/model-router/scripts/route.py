@@ -32,6 +32,7 @@ BUILD_RE = re.compile(r"`((?:dotnet (?:build|publish)|npx tsc|npx ng build|ng bu
                       r"mvn [\w -]*package|gradle\w* build|cargo build|go build)[^`]*)`")
 LIVE_CHECK_PROMPT = "Reply with the single word OK."
 EFFORT_HEADER = "## Effort"
+LEARNINGS_HEADER = "## Learnings from past tasks"
 
 
 # ---------- config and plan parsing ----------
@@ -97,7 +98,7 @@ def build_command(text, effort):
     explicit = field_line(effort, "Build")
     if explicit:
         return explicit
-    m = BUILD_RE.search(text)
+    m = BUILD_RE.search(text.split(LEARNINGS_HEADER, 1)[0])
     return m.group(1).strip() if m else None
 
 
@@ -378,11 +379,14 @@ table{{border-collapse:collapse;min-width:560px}}th,td{{padding:4px 10px;border-
 
 def check_claude(live):
     """Errors for the claude CLI used by reviews and the Claude fallback."""
-    if not shutil.which("claude"):
-        return ["claude CLI not found on PATH"]
-    status = subprocess.run(["claude", "auth", "status"], capture_output=True, text=True, timeout=60)
+    claude = shutil.which(os.environ.get("CLAUDE_BIN", "claude"))
+    if not claude:
+        return ["claude CLI not found on PATH (or CLAUDE_BIN)"]
     try:
+        status = subprocess.run([claude, "auth", "status"], capture_output=True, text=True, timeout=60)
         logged_in = json.loads(status.stdout).get("loggedIn")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return [f"claude auth status failed: {e}"]
     except json.JSONDecodeError:
         logged_in = False
     if not logged_in:
@@ -390,10 +394,12 @@ def check_claude(live):
     if live:
         env = dict(os.environ, CLAUDE_CODE_REVIEW_ACTIVE="1")
         try:
-            result = subprocess.run(["claude", "-p", "--model", "haiku", LIVE_CHECK_PROMPT], capture_output=True,
+            result = subprocess.run([claude, "-p", "--model", "haiku", LIVE_CHECK_PROMPT], capture_output=True,
                                     text=True, encoding="utf-8", timeout=180, env=env)
         except subprocess.TimeoutExpired:
             return ["claude live check timed out"]
+        except OSError as e:
+            return [f"claude live check could not start: {e}"]
         if result.returncode != 0 or "OK" not in result.stdout:
             detail = (result.stderr or result.stdout).strip().splitlines()[-1:] or ["no output"]
             return [f"claude session is not usable (sign in again: claude auth login): {detail[0][:200]}"]
