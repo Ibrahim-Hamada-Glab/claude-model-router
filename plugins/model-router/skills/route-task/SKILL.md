@@ -1,0 +1,48 @@
+---
+name: route-task
+description: Use when the user says "route <task>", "run <task>", "pipeline <task>", "which model should implement this", "router stats" or "router dashboard", or right after a handoff plan is approved. Picks the Antigravity (agy) or Claude Code model for .plans/<task>.md from its Effort size/work/tags, quota left and past review scores; can run the whole implement + independent cross-model review + scoring pipeline in a worktree.
+---
+
+# Route an approved plan to an implementer model
+
+Scripts: `R="${CLAUDE_PLUGIN_ROOT}/scripts"`. Config: `~/.claude/plugins/data/model-router/routing.json` (overrides the plugin defaults key by key).
+
+1. Find `<repo>/.plans/<task-slug>.md`. It must have a `## Effort` block (written by `handoff-plan`):
+   `- Size: S|M|L|XL`, `- Risk: low|medium|high`, `- Files: N`, `- Work: boilerplate|feature|refactor|bugfix`, `- Tags: a,b`, `- Reason: ...`.
+   If missing, fill it from the plan using the rubric below, show it to the user, and wait for approval.
+2. Pick the mode (never ask: plan approval or "run" means pipeline, "route" means manual):
+   - **Pipeline (hands-off; default for "run <task>" and for approving a plan written by `handoff-plan`)**: start it right away, no extra confirmation, in the background:
+     `python "$R/pipeline.py" "<plan>" --base <plan's Base ref>`.
+     It routes, creates worktree `../<repo>-<task>` on branch `ai/<task>`, runs the model headless there
+     (agy `--mode auto` / claude `--permission-mode auto`), appends confirmed past learnings (learn.py recall) to the worktree plan, records time + tokens, then runs the independent review, scores it and adds a learning record.
+     Several plans can run in parallel (one worktree each). When done, relay the verdict in <=10 lines and say where the branch is.
+     Merging stays with the user (follow the worktree rules in AGENTS.md).
+   - **Manual ("route <task>")**: `python "$R/route.py" route "<plan>"`, then tell the user the routed model and the interactive command. Do not run it.
+3. Routing logic (for explaining results): risk high bumps one size; a model whose decayed score (60-day half-life) is below 0.6
+   on the most specific match with >=3 samples (size+work+tag, then size+work, then size) is skipped up one size;
+   quota below 25% in `agy usage` falls back to Claude Code; every 5th task of a size tries a `candidates` model with <3 samples.
+4. Review ("review <task>", or after a manual run; `review-plan` delegates here):
+   a. Run the plan's build command once in the repo/worktree. If it fails, that is a fix round: fix (or send back), then continue.
+   b. In the background: `python "$R/review.py" "<plan>" --base <Base ref> --round <fix rounds done, 0 first>`.
+      Free scope pre-check, then a first-pass reviewer from the other model family than the implementer (Gemini via read-only
+      `agy --mode plan` for Claude-written code, Claude Opus otherwise; Claude if Gemini quota is low), then a Claude verifier
+      that tries to disprove each finding. Report: `.plans/<task>.review.md`.
+   c. Relay only the verified result (scope flags, Checklist NOT MET, Confirmed findings), <=10 lines. Do not re-review it yourself.
+   d. The script records the score itself on PASS, or on FAIL at round 2. Do not call `record` by hand.
+   e. FAIL before round 2: fix the confirmed items (or re-route with `route.py route "<plan>" --escalate`), then repeat b with the next round.
+5. Reporting: `python "$R/route.py" stats` (scores per size/model/work, avg minutes/tokens, planner calibration) and
+   `python "$R/route.py" dashboard` (writes a local HTML file and prints its path; open it in the browser).
+   Full dashboard app: `docker compose up -d` in `D:\Softec Projects\claude-model-router\dashboard`, then http://localhost:8085.
+6. Manual score only when the review script could not run:
+   `python "$R/route.py" record "<plan>" --result pass|fail --rounds N --bugs N [--files N --lines N]`.
+   Score = 1 - 0.25 per fix round - 0.1 per confirmed bug (fail = 0).
+7. Trying another model: add it to `candidates.<size>` in the data-folder routing.json, e.g.
+   `{"cli": "agy", "model": "gemini-4-neon-high", "pool": "Gemini Models"}`.
+
+## Effort rubric
+- **S**: 1-2 files, boilerplate/CRUD/rename/docs following an existing pattern.
+- **M**: 3-5 files, a feature in one layer, reuses existing helpers, no data-model change.
+- **L**: 6+ files or cross-layer (API + UI), new logic with edge cases, or touches shared libs.
+- **XL**: architecture, data model/migration, concurrency, security/auth, or unclear requirements.
+- **Risk high** (bumps one size): data loss possible, auth/permissions, migrations, public API contracts, money.
+- **Tags**: 1-3 lowercase tech/domain tags (e.g. `angular`, `dotnet`, `efcore`, `couchbase`, `reports`); reuse existing tags (see `route.py stats`).

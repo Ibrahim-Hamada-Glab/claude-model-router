@@ -1,0 +1,254 @@
+"""Independent review of an implemented handoff plan, then automatic scoring of the implementer.
+
+Usage: review.py <plan.md> --base <ref> [--round N]
+
+0. Scope check (free): files changed outside the plan's Files list are flagged.
+1. Review: a fresh headless reviewer from the OTHER model family than the implementer (Gemini via
+   `agy --mode plan` for Claude-written code, Claude otherwise) checks the diff <base>...HEAD against the plan,
+   with read-only access to the repo and its sibling repos. Falls back to Claude when Gemini quota is low or agy fails.
+2. Verify: a headless Claude tries to disprove each finding using the real code.
+The report is written next to the plan as <task>.review.md. On PASS, or FAIL at the last allowed round, the
+routed model's score is recorded with the diff size (see route.py record).
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from route import load_config, plan_info, pool_ok, quota_remaining, record_score, section  # noqa: E402
+
+TIMEOUT_SECONDS = 900
+MAX_DIFF_CHARS = 200_000
+MAX_FIX_ROUNDS = 2
+READ_ONLY_TOOLS = "Read,Grep,Glob"
+WRITE_TOOLS = "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch"
+VERDICT_RE = re.compile(r"VERDICT:\s*(PASS|FAIL)\s*;\s*BUGS:\s*(\d+)", re.I)
+FILES_BLOCK_RE = re.compile(r"^(?:#+\s*Files\b|\s*[-*]\s*\*\*Files\*\*)(.*?)(?=^#+\s|^\s*[-*]\s*\*\*\w|\Z)",
+                            re.M | re.S | re.I)
+FINDING_RE = re.compile(r"^\s*\d+[.)]\s", re.M)
+ITEM_RE = re.compile(r"^\s*(?:[-*]|\d+[.)])\s", re.M)
+PATH_RE = re.compile(r"[\w.\-/\\]+\.[A-Za-z][\w]{0,7}\b")
+
+COMMON_RULES = """Project rules:
+- Report real defects only, with severity (high/medium/low), file:line and a concrete failing scenario. No style nits, no praise.
+- Do not assume code is correct because it looks plausible; check the logic and the math. Do not invent findings.
+- `direction: ltr; unicode-bidi: bidi-override` is an intentional system-wide convention; never report it.
+- Added or changed test files/projects in the diff (*Tests.cs, *.spec.ts, *.test.*, a Tests/ project) are a high finding: tests are never committed.
+- You have read-only access. The current directory is the repository; sibling repositories (shared libraries,
+  services sharing the same tables) are in the parent folder and readable too. You cannot run builds or tests.
+"""
+
+REVIEW_PROMPT = """You are an independent reviewer. Another agent implemented the approved plan below. You did not write the plan or
+the code and have seen no discussion about it: the plan is the spec, the diff is the work. Read the surrounding code you need.
+
+Check, in this order:
+1. Every item of the plan's Done checklist: MET / NOT MET / BUILD (items that only need a build or test run), with file:line.
+2. Missing work: files or steps the plan lists that have no change in the diff.
+3. Scope drift: changes outside the plan's Files (a free pre-check list is given below), or anything under Out of scope.
+4. Ignored reuse: new helpers or logic duplicating existing code the plan named under Reuse, or that already exists (cite it).
+5. Defects: correctness, security, data loss, edge cases (null/empty/zero, concurrency), swallowed errors,
+   breaking API/DB/migration changes, DB calls in loops, unbounded queries.
+
+""" + COMMON_RULES + """
+Output markdown only:
+## Checklist
+One line per Done checklist item with its status and evidence.
+## Findings
+Numbered findings from checks 2-5, or exactly "No issues found."
+"""
+
+VERIFY_PROMPT = """You are a second, independent verifier. Another reviewer checked the diff below against the plan and produced the report
+below. Reviewers often state guesses about code outside the diff as facts. Try to DISPROVE each finding and each NOT MET checklist
+item using the real code. Do not trust the reviewer's description of code you can read yourself.
+
+For each finding decide: CONFIRMED (cite file:line evidence), WRONG (cite what disproves it), UNREACHABLE (no realistic input reaches it),
+or UNVERIFIABLE (say what is missing). Re-check each checklist status the same way.
+
+""" + COMMON_RULES + """
+Output exactly this markdown and nothing else:
+## Checklist
+Final status per Done checklist item (MET / NOT MET / BUILD) with evidence.
+## Confirmed
+Severity, file:line, the defect, the evidence. "None." if none.
+## Rejected
+One line per WRONG or UNREACHABLE finding with evidence. Omit if empty.
+## Unverifiable
+One line each. Omit if empty.
+
+Last line, exactly: VERDICT: PASS; BUGS: <number of confirmed findings>
+or:                 VERDICT: FAIL; BUGS: <number of confirmed findings>
+PASS only when no checklist item is NOT MET and there is no confirmed high-severity finding.
+"""
+
+
+def git(args, cwd):
+    result = subprocess.run(["git", *args], capture_output=True, text=True, encoding="utf-8", cwd=cwd)
+    if result.returncode != 0:
+        sys.exit(f"git {' '.join(args)} failed: {result.stderr.strip()}")
+    return result.stdout
+
+
+def executable(name):
+    found = shutil.which(os.environ.get(f"{name.upper()}_BIN", name))
+    if not found:
+        sys.exit(f"{name} executable not found on PATH")
+    return found
+
+
+# ---------- free pre-checks ----------
+
+def planned_paths(plan_text):
+    m = FILES_BLOCK_RE.search(plan_text)
+    if not m:
+        return None
+    return {p.replace("\\", "/").strip("./").lower() for p in PATH_RE.findall(m.group(1))}
+
+
+def out_of_plan(changed, planned):
+    def matches(path):
+        path = path.lower()
+        return any(path.endswith(p) or p.endswith(path) or path.rsplit("/", 1)[-1] == p.rsplit("/", 1)[-1]
+                   for p in planned)
+    return [c for c in changed if not c.startswith(".plans/") and not matches(c)]
+
+
+def diff_size(base, repo):
+    files = lines = 0
+    for row in git(["diff", "--numstat", f"{base}...HEAD"], repo).splitlines():
+        added, deleted, path = row.split("\t", 2)
+        if path.startswith(".plans/"):
+            continue
+        files += 1
+        if added != "-":
+            lines += int(added) + int(deleted)
+    return files, lines
+
+
+# ---------- reviewers ----------
+
+def run_claude(prompt, repo, model):
+    args = ["-p", "--model", model, "--allowedTools", READ_ONLY_TOOLS, "--disallowedTools", WRITE_TOOLS,
+            "--add-dir", str(repo.parent)]
+    env = dict(os.environ, CLAUDE_CODE_REVIEW_ACTIVE="1")
+    result = subprocess.run([executable("claude"), *args], input=prompt, capture_output=True, text=True,
+                            encoding="utf-8", timeout=TIMEOUT_SECONDS, env=env, cwd=repo)
+    output = result.stdout.strip()
+    if result.returncode != 0 or not output:
+        sys.exit(f"claude review failed (exit {result.returncode}): {result.stderr.strip()[:500]}")
+    return output
+
+
+def run_agy(prompt, repo, model, plan):
+    """Gemini review in agy's read-only plan mode. The prompt goes through a file (too long for argv).
+    Returns None on any failure so the caller can fall back to Claude."""
+    prompt_file = plan.with_name(plan.stem + ".review-prompt.md")
+    prompt_file.write_text(prompt, encoding="utf-8")
+    argv = [executable("agy"), "--mode", "plan", "--model", model, "--add-dir", str(repo.parent),
+            "--output-format", "json", "--print-timeout", f"{TIMEOUT_SECONDS}s",
+            "-p", f"Read the file {prompt_file} and follow its instructions exactly. Output only what it asks for."]
+    try:
+        result = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8",
+                                timeout=TIMEOUT_SECONDS + 60, cwd=repo)
+        response = json.loads(result.stdout).get("response", "").strip()
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as e:
+        print(f"warning: agy review failed ({e}); falling back to Claude", file=sys.stderr)
+        return None
+    finally:
+        prompt_file.unlink(missing_ok=True)
+    if result.returncode != 0 or "## Checklist" not in response:
+        print(f"warning: agy review unusable (exit {result.returncode}); falling back to Claude", file=sys.stderr)
+        return None
+    return response
+
+
+def first_pass(prompt, repo, plan, info, cfg):
+    """Reviewer from the other model family than the implementer."""
+    claude_model = cfg["reviewers"]["claude"]["model"]
+    agy = cfg["reviewers"]["agy"]
+    if (info["model"] or "").lower().startswith("claude") and pool_ok(agy, quota_remaining(cfg), cfg):
+        review = run_agy(prompt, repo, agy["model"], plan)
+        if review:
+            return review, f"agy / {agy['model']}"
+    return run_claude(prompt, repo, claude_model), f"claude / {claude_model}"
+
+
+# ---------- main flow ----------
+
+def run_review(plan, base, round_number):
+    plan = Path(plan).resolve()
+    if not plan.is_file():
+        sys.exit(f"plan not found: {plan}")
+    cfg = load_config()
+    repo = Path(git(["rev-parse", "--show-toplevel"], plan.parent).strip())
+    plan_text = plan.read_text(encoding="utf-8-sig")
+    info = plan_info(plan_text)
+    diff = git(["diff", "--stat", "--patch", f"{base}...HEAD", "--", ".", ":(exclude).plans"], repo)
+    if not diff.strip():
+        sys.exit(f"no changes between {base} and HEAD")
+    if len(diff) > MAX_DIFF_CHARS:
+        diff = diff[:MAX_DIFF_CHARS] + "\n(diff truncated; files past the limit were not reviewed)"
+
+    changed = git(["diff", "--name-only", f"{base}...HEAD"], repo).split()
+    planned = planned_paths(plan_text)
+    scope_violations = None
+    if planned is None:
+        scope = "Scope pre-check skipped: no Files section found in the plan."
+    else:
+        extra = out_of_plan(changed, planned)
+        scope_violations = len(extra)
+        scope = ("Files changed outside the plan's Files list: " + ", ".join(extra)) if extra \
+            else "Scope pre-check: every changed file is listed in the plan."
+    files, lines = diff_size(base, repo)
+
+    spec = (f"Approved plan:\n{plan_text}\n\n{scope}\n\nDiff ({base}...HEAD):\n{diff}")
+    review, reviewer = first_pass(REVIEW_PROMPT + "\n" + spec, repo, plan, info, cfg)
+    verifier_model = cfg["reviewers"]["claude"]["model"]
+    verified = run_claude(VERIFY_PROMPT + "\n" + spec + "\n\nReviewer report:\n" + review, repo, verifier_model)
+
+    report_path = plan.with_name(plan.stem + ".review.md")
+    report_path.write_text(
+        f"# Review of {plan.name} (round {round_number})\n\n"
+        f"Implementer: {info['cli'] or '?'} / {info['model'] or '?'} | Reviewer: {reviewer} | "
+        f"Verifier: claude / {verifier_model} | Diff: {files} files, {lines} lines\n\n{scope}\n\n{verified}\n\n"
+        f"<details><summary>First-pass review ({reviewer})</summary>\n\n{review}\n\n</details>\n",
+        encoding="utf-8", newline="")
+    print(f"{scope}\nReviewer: {reviewer}; verifier: claude / {verifier_model}\n\n{verified}\n\nreport: {report_path}")
+
+    match = VERDICT_RE.search(verified)
+    if not match:
+        sys.exit("no VERDICT line in the verifier output; score not recorded")
+    verdict, bugs = match.group(1).upper(), int(match.group(2))
+    findings = section(review, "## Findings") or ""
+    stats = {"reviewer": reviewer,
+             "first_pass_findings": 0 if "No issues found" in findings else len(FINDING_RE.findall(findings)),
+             "rejected": len(ITEM_RE.findall(section(verified, "## Rejected") or "")),
+             "scope_violations": scope_violations,
+             "checklist_not_met": (section(verified, "## Checklist") or "").upper().count("NOT MET")}
+    if verdict == "PASS" or round_number >= MAX_FIX_ROUNDS:
+        if info["model"]:
+            print(record_score(plan, "pass" if verdict == "PASS" else "fail", round_number, bugs, cfg, files, lines, stats))
+        else:
+            print("plan has no Routing section; score not recorded")
+    else:
+        print(f"FAIL on round {round_number}: fix the confirmed items, then review again with --round {round_number + 1}")
+    confirmed = (section(verified, "## Confirmed") or "").strip()
+    return {"verdict": verdict, "bugs": bugs, "files": files, "lines": lines, "reviewer": reviewer,
+            "first_confirmed": "" if confirmed.startswith("None") else confirmed.splitlines()[0] if confirmed else ""}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("plan")
+    parser.add_argument("--base", required=True, help="branch/commit the work started from (the plan's Base)")
+    parser.add_argument("--round", type=int, default=0, help="fix rounds done before this review (0 = first review)")
+    args = parser.parse_args()
+    run_review(args.plan, args.base, args.round)
+
+
+if __name__ == "__main__":
+    main()

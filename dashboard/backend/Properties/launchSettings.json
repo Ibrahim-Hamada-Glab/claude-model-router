@@ -1,0 +1,14 @@
+{
+  "profiles": {
+    "http": {
+      "commandName": "Project",
+      "launchBrowser": false,
+      "applicationUrl": "http://localhost:5080",
+      "environmentVariables": {
+        "ASPNETCORE_ENVIRONMENT": "Development",
+        "Data__ScoresPath": "%USERPROFILE%\\.claude\\plugins\\data\\model-router\\scores.jsonl",
+        "Data__RoutingPath": "%USERPROFILE%\\.claude\\plugins\\data\\model-router\\routing.json"
+      }
+    }
+  }
+}

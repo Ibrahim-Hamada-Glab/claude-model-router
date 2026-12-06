@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.angular/
+bin/
+obj/
+__pycache__/
+*.user

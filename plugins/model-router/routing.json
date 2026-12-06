@@ -1,0 +1,37 @@
+{
+  "sizes": ["S", "M", "L", "XL"],
+  "riskBump": { "high": 1 },
+  "sizeFileLimits": { "S": 2, "M": 5, "L": 12 },
+  "prompt": "Implement {plan} exactly. Build before every commit.",
+  "clis": {
+    "agy":    "agy --model {model} -i \"{prompt}\"",
+    "claude": "claude --model {model} \"{prompt}\""
+  },
+  "headless": {
+    "agy":    ["agy", "--mode", "auto", "--model", "{model}", "--output-format", "json", "-p", "{prompt}"],
+    "claude": ["claude", "-p", "--model", "{model}", "--permission-mode", "auto", "--output-format", "json", "{prompt}"]
+  },
+  "pipeline": {
+    "branchPrefix": "ai/",
+    "timeoutSeconds": 3600,
+    "prompt": "Implement {plan} exactly. Build before every commit. Commit your work on the current branch; do not push."
+  },
+  "reviewers": {
+    "claude": { "model": "opus" },
+    "agy":    { "model": "gemini-4-carbon-high", "pool": "Gemini Models" }
+  },
+  "quota": { "command": ["agy", "usage"], "minRemainingPct": 25 },
+  "scoring": { "minSamples": 3, "escalateBelow": 0.6, "fixRoundPenalty": 0.25, "bugPenalty": 0.1,
+               "halfLifeDays": 60, "exploreEvery": 5 },
+  "routes": {
+    "S":  [ { "cli": "agy", "model": "gemini-4-carbon-medium", "pool": "Gemini Models" },
+            { "cli": "claude", "model": "claude-sonnet-5-5" } ],
+    "M":  [ { "cli": "agy", "model": "gemini-4-carbon-medium", "pool": "Gemini Models" },
+            { "cli": "claude", "model": "claude-sonnet-5-5" } ],
+    "L":  [ { "cli": "agy", "model": "claude-sonnet-5-5-high", "pool": "Claude and GPT models" },
+            { "cli": "claude", "model": "claude-sonnet-5-5" } ],
+    "XL": [ { "cli": "agy", "model": "claude-opus-5-5-high", "pool": "Claude and GPT models" },
+            { "cli": "claude", "model": "claude-opus-5-5" } ]
+  },
+  "candidates": { "S": [], "M": [], "L": [], "XL": [] }
+}

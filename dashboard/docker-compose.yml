@@ -1,0 +1,19 @@
+name: model-router-dashboard
+
+services:
+  backend:
+    build: ./backend
+    image: model-router-dashboard-backend:latest
+    volumes:
+      # Router data folder (scores.jsonl, routing.json), read-only.
+      - ${ROUTER_DATA:-${USERPROFILE}/.claude/plugins/data/model-router}:/data:ro
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    image: model-router-dashboard-frontend:latest
+    depends_on:
+      - backend
+    ports:
+      - "${DASHBOARD_PORT:-8085}:80"
+    restart: unless-stopped

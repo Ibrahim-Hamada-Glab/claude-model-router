@@ -1,0 +1,395 @@
+"""Route a handoff plan to an implementer model, score results, and report.
+
+Usage:
+  route.py route  <plan.md> [--escalate]    pick model, write '## Routing' into the plan, print the command
+  route.py record <plan.md> --result pass|fail --rounds N --bugs N [--files N --lines N]
+  route.py stats                             scores per size/model/work, time/tokens, planner calibration
+  route.py dashboard                         write dashboard.html to the data folder
+
+Config and scores live in ~/.claude/plugins/data/model-router/. routing.json there overrides the plugin's
+defaults key by key (copied on first run).
+"""
+import argparse
+import html
+import json
+import re
+import shutil
+import subprocess
+import sys
+from collections import defaultdict
+from datetime import date, datetime
+from pathlib import Path
+
+DATA = Path.home() / ".claude" / "plugins" / "data" / "model-router"
+CONFIG = DATA / "routing.json"
+SCORES = DATA / "scores.jsonl"
+DASHBOARD = DATA / "dashboard.html"
+DEFAULT_CONFIG = Path(__file__).resolve().parent.parent / "routing.json"
+ROUTING_HEADER = "## Routing"
+EFFORT_HEADER = "## Effort"
+
+
+# ---------- config and plan parsing ----------
+
+def load_config():
+    config = json.loads(DEFAULT_CONFIG.read_text(encoding="utf-8"))
+    if not CONFIG.exists():
+        DATA.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(DEFAULT_CONFIG, CONFIG)
+        return config
+    for key, value in json.loads(CONFIG.read_text(encoding="utf-8")).items():
+        if isinstance(value, dict) and isinstance(config.get(key), dict):
+            config[key].update(value)
+        else:
+            config[key] = value
+    return config
+
+
+def section(text, header):
+    m = re.search(rf"^{re.escape(header)}\s*$(.*?)(?=^## |\Z)", text, re.M | re.S)
+    return m.group(1) if m else None
+
+
+def field_line(block, name):
+    m = re.search(rf"^\s*[-*]\s*\**{name}\**\s*:\s*(.+)$", block or "", re.M | re.I)
+    return m.group(1).strip().strip("*`").strip() if m else None
+
+
+def field(block, name):
+    value = field_line(block, name)
+    m = re.match(r"[\w./-]+", value or "")
+    return m.group(0) if m else None
+
+
+def number(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def plan_info(text):
+    effort, routing = section(text, EFFORT_HEADER), section(text, ROUTING_HEADER)
+    tags = re.split(r"[,\s]+", (field_line(effort, "Tags") or "").replace("`", "").lower())
+    return {
+        "planned_size": (field(effort, "Size") or "").upper(),
+        "risk": (field(effort, "Risk") or "").lower(),
+        "work": (field(effort, "Work") or "").lower(),
+        "tags": sorted(t for t in tags if t),
+        "routed_size": (field(routing, "Routed size") or "").upper(),
+        "model": field(routing, "Model"),
+        "cli": field(routing, "CLI"),
+        "duration_s": number(field(routing, "Duration")),
+        "tokens": number(field(routing, "Tokens")),
+        "route_kind": field_line(routing, "Route kind"),
+        "routed_at": field_line(routing, "Routed at"),
+    }
+
+
+def repo_name(plan):
+    """Main repository folder name (worktrees resolve to their main repo)."""
+    result = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                            capture_output=True, text=True, cwd=Path(plan).parent)
+    return Path(result.stdout.strip()).parent.name if result.returncode == 0 else None
+
+
+def set_routing_fields(plan, updates):
+    """Replace or append '- Key: value' lines inside the plan's '## Routing' section."""
+    plan = Path(plan)
+    text = plan.read_text(encoding="utf-8-sig")
+    block = section(text, ROUTING_HEADER)
+    if block is None:
+        block = "\n"
+        text = text.rstrip() + f"\n\n{ROUTING_HEADER}\n"
+    new_block = block
+    for key, value in updates.items():
+        line = f"- {key}: {value}"
+        pattern = rf"^\s*[-*]\s*{re.escape(key)}\s*:.*$"
+        if re.search(pattern, new_block, re.M):
+            new_block = re.sub(pattern, lambda _: line, new_block, count=1, flags=re.M)
+        else:
+            new_block = new_block.rstrip("\n") + "\n" + line + "\n"
+    text = re.sub(rf"^{re.escape(ROUTING_HEADER)}\s*$.*?(?=^## |\Z)",
+                  lambda _: ROUTING_HEADER + "\n" + new_block.lstrip("\n").rstrip("\n") + "\n\n",
+                  text, count=1, flags=re.M | re.S)
+    plan.write_text(text, encoding="utf-8", newline="")
+
+
+# ---------- quota and scores ----------
+
+def quota_remaining(cfg):
+    """Return {pool: lowest remaining %} from the quota command, or None if it cannot run."""
+    try:
+        out = subprocess.run(cfg["quota"]["command"], capture_output=True, text=True, timeout=60).stdout
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"warning: quota check failed ({e}); quota-pool targets skipped", file=sys.stderr)
+        return None
+    pools = {}
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 3 and parts[2].strip().endswith("%"):
+            pct = float(parts[2].strip().rstrip("%"))
+            pools[parts[0]] = min(pct, pools.get(parts[0], 100.0))
+    return pools
+
+
+def pool_ok(target, pools, cfg):
+    pool = target.get("pool")
+    return pool is None or bool(pools) and pools.get(pool, -1) >= cfg["quota"]["minRemainingPct"]
+
+
+def load_scores():
+    if not SCORES.exists():
+        return []
+    return [json.loads(line) for line in SCORES.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def weighted_average(records, cfg):
+    """Score average where a record's weight halves every halfLifeDays."""
+    if not records:
+        return None
+    today = date.today()
+    weights = [0.5 ** ((today - date.fromisoformat(r["date"])).days / cfg["scoring"]["halfLifeDays"])
+               for r in records]
+    return sum(w * r["score"] for w, r in zip(weights, records)) / sum(weights)
+
+
+def model_score(records, size, model, work, tags, cfg):
+    """Most specific (avg, n, level) with at least minSamples: size+work+tag, then size+work, then size."""
+    same = [r for r in records if r["size"] == size and r["model"] == model]
+    levels = [
+        ("size+work+tag", [r for r in same if work and r.get("work") == work and set(tags) & set(r.get("tags", []))]),
+        ("size+work", [r for r in same if work and r.get("work") == work]),
+        ("size", same),
+    ]
+    for label, group in levels:
+        if len(group) >= cfg["scoring"]["minSamples"]:
+            return weighted_average(group, cfg), len(group), label
+    return None, len(same), "size"
+
+
+# ---------- routing ----------
+
+def pick_target(cfg, size, pools):
+    for target in cfg["routes"][size]:
+        if pool_ok(target, pools, cfg):
+            pool = target.get("pool")
+            return target, (f"{pool} {pools[pool]:.0f}% left" if pool else "fallback")
+    return cfg["routes"][size][-1], "fallback"
+
+
+def pick_candidate(cfg, size, pools, records):
+    """Every exploreEvery-th task of a size goes to a candidate that still has too few scores."""
+    candidates = cfg.get("candidates", {}).get(size, [])
+    routed = sum(1 for r in records if r["size"] == size)
+    if not candidates or (routed + 1) % cfg["scoring"]["exploreEvery"]:
+        return None
+    for candidate in candidates:
+        n = sum(1 for r in records if r["size"] == size and r["model"] == candidate["model"])
+        if n < cfg["scoring"]["minSamples"] and pool_ok(candidate, pools, cfg):
+            return candidate
+    return None
+
+
+def route_plan(plan, cfg, escalate=False):
+    plan = Path(plan)
+    info = plan_info(plan.read_text(encoding="utf-8-sig"))
+    sizes = cfg["sizes"]
+    if info["planned_size"] not in sizes:
+        sys.exit(f"{plan}: missing '{EFFORT_HEADER}' block with '- Size: {'|'.join(sizes)}'")
+    level = sizes.index(info["planned_size"]) + cfg["riskBump"].get(info["risk"], 0)
+    reasons = [f"size {info['planned_size']}, risk {info['risk'] or 'n/a'}"]
+    if escalate and info["routed_size"] in sizes:
+        level = sizes.index(info["routed_size"]) + 1
+        reasons.append("escalated")
+
+    kinds = ["escalated"] if escalate and "escalated" in reasons else []
+    pools = quota_remaining(cfg)
+    records = load_scores()
+    while True:
+        level = min(level, len(sizes) - 1)
+        size = sizes[level]
+        candidate = pick_candidate(cfg, size, pools, records)
+        if candidate:
+            target, why = candidate, "exploring candidate"
+            kinds.append("exploring")
+            break
+        target, why = pick_target(cfg, size, pools)
+        avg, n, label = model_score(records, size, target["model"], info["work"], info["tags"], cfg)
+        if avg is not None and avg < cfg["scoring"]["escalateBelow"] and level < len(sizes) - 1:
+            reasons.append(f"{target['model']} scores {avg:.2f} ({label}, n={n}) on {size}, up one size")
+            level += 1
+            if "escalated" not in kinds:
+                kinds.append("escalated")
+            continue
+        break
+    reasons.append(why)
+    if why == "fallback":
+        kinds.append("fallback")
+
+    prompt = cfg["prompt"].format(plan=plan.as_posix())
+    command = cfg["clis"][target["cli"]].format(model=target["model"], prompt=prompt)
+    set_routing_fields(plan, {"Routed size": size, "CLI": target["cli"], "Model": target["model"],
+                              "Why": "; ".join(reasons), "Command": f"`{command}`",
+                              "Route kind": "+".join(kinds) or "primary",
+                              "Routed at": datetime.now().isoformat(timespec="seconds"),
+                              "Duration": "-", "Tokens": "-"})
+    return {"size": size, "target": target, "reasons": reasons, "command": command}
+
+
+def record_score(plan, result, rounds, bugs, cfg, files=None, lines=None, review=None):
+    """Append one score; review holds reviewer stats (reviewer, findings, rejected, scope, checklist)."""
+    plan = Path(plan)
+    info = plan_info(plan.read_text(encoding="utf-8-sig"))
+    if not info["routed_size"] or not info["model"]:
+        sys.exit(f"{plan}: no '{ROUTING_HEADER}' section; run 'route' first")
+    sc = cfg["scoring"]
+    score = 0.0 if result == "fail" else max(0.0, 1 - sc["fixRoundPenalty"] * rounds - sc["bugPenalty"] * bugs)
+    record = {"date": date.today().isoformat(), "plan": plan.stem, "size": info["routed_size"],
+              "planned_size": info["planned_size"], "model": info["model"], "cli": info["cli"],
+              "work": info["work"], "tags": info["tags"], "result": result, "rounds": rounds, "bugs": bugs,
+              "score": round(score, 2), "files_changed": files, "lines_changed": lines,
+              "duration_s": info["duration_s"], "tokens": info["tokens"], "repo": repo_name(plan),
+              "route_kind": info["route_kind"], "routed_at": info["routed_at"],
+              "verdict_at": datetime.now().isoformat(timespec="seconds"), **(review or {})}
+    DATA.mkdir(parents=True, exist_ok=True)
+    with SCORES.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(record) + "\n")
+    return f"recorded {info['model']} on {info['routed_size']}: score {score:.2f}"
+
+
+# ---------- reporting ----------
+
+def mean(values):
+    values = [v for v in values if v is not None]
+    return sum(values) / len(values) if values else None
+
+
+def model_rows(records, cfg):
+    groups = defaultdict(list)
+    for r in records:
+        groups[(r["size"], r["model"], r.get("work") or "-")].append(r)
+    rows = []
+    for (size, model, work), group in sorted(groups.items()):
+        duration = mean([r.get("duration_s") for r in group])
+        rows.append({"size": size, "model": model, "work": work, "n": len(group),
+                     "score": weighted_average(group, cfg),
+                     "minutes": duration / 60 if duration is not None else None,
+                     "tokens": mean([r.get("tokens") for r in group])})
+    return rows
+
+
+def calibration_rows(records, cfg):
+    groups = defaultdict(list)
+    for r in records:
+        if r.get("planned_size") and r.get("files_changed") is not None:
+            groups[r["planned_size"]].append(r)
+    rows = []
+    for size in cfg["sizes"]:
+        group = groups.get(size)
+        if not group:
+            continue
+        files = mean([r["files_changed"] for r in group])
+        limit = cfg["sizeFileLimits"].get(size)
+        rows.append({"size": size, "n": len(group), "files": files,
+                     "lines": mean([r.get("lines_changed") for r in group]),
+                     "rounds": mean([r["rounds"] for r in group]),
+                     "flag": f"underestimated: avg {files:.1f} files > {limit}" if limit and files > limit else ""})
+    return rows
+
+
+def fmt(value, pattern="{:.2f}"):
+    return "-" if value is None else pattern.format(value)
+
+
+def cmd_stats(args, cfg):
+    records = load_scores()
+    if not records:
+        print("no scores yet")
+        return
+    print("size model                        work         n  score  min   tokens")
+    for row in model_rows(records, cfg):
+        print(f"{row['size']:4} {row['model']:28} {row['work']:11} {row['n']:3}  {fmt(row['score'])}  "
+              f"{fmt(row['minutes'], '{:.0f}'):4}  {fmt(row['tokens'], '{:.0f}')}")
+    calibration = calibration_rows(records, cfg)
+    if calibration:
+        print("\nplanner calibration (planned size -> actual)")
+        for row in calibration:
+            print(f"{row['size']:3} n={row['n']:<3} files {fmt(row['files'], '{:.1f}')}  lines {fmt(row['lines'], '{:.0f}')}"
+                  f"  rounds {fmt(row['rounds'], '{:.1f}')}  {row['flag']}")
+
+
+def bar(value):
+    width = 0 if value is None else max(0, min(100, value * 100))
+    color = "#2e7d32" if value is not None and value >= 0.8 else "#f9a825" if value is not None and value >= 0.6 else "#c62828"
+    return f'<div class="bar"><span style="width:{width:.0f}%;background:{color}"></span></div>'
+
+
+def table(headers, rows):
+    head = "".join(f"<th>{html.escape(h)}</th>" for h in headers)
+    body = "".join("<tr>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>" for row in rows)
+    return f"<table><thead><tr>{head}</tr></thead><tbody>{body or '<tr><td colspan=9>No data yet</td></tr>'}</tbody></table>"
+
+
+def cmd_dashboard(args, cfg):
+    records = load_scores()
+    esc = html.escape
+    models = table(["Size", "Model", "Work", "n", "Weighted score", "", "Avg min", "Avg tokens"],
+                   [[r["size"], esc(r["model"]), esc(r["work"]), r["n"], fmt(r["score"]), bar(r["score"]),
+                     fmt(r["minutes"], "{:.0f}"), fmt(r["tokens"], "{:,.0f}")] for r in model_rows(records, cfg)])
+    monthly = defaultdict(list)
+    for r in records:
+        monthly[(r["date"][:7], r["model"])].append(r["score"])
+    timeline = table(["Month", "Model", "n", "Avg score", ""],
+                     [[m, esc(model), len(s), fmt(mean(s)), bar(mean(s))] for (m, model), s in sorted(monthly.items())])
+    pools = quota_remaining(cfg) or {}
+    quota = table(["Pool", "Remaining", ""], [[esc(p), f"{v:.0f}%", bar(v / 100)] for p, v in sorted(pools.items())])
+    calibration = table(["Planned size", "n", "Avg files", "Avg lines", "Avg fix rounds", "Flag"],
+                        [[r["size"], r["n"], fmt(r["files"], "{:.1f}"), fmt(r["lines"], "{:.0f}"),
+                          fmt(r["rounds"], "{:.1f}"), esc(r["flag"])] for r in calibration_rows(records, cfg)])
+    page = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>Model router dashboard</title><style>
+body{{font:14px system-ui,sans-serif;margin:24px;color:#222}}h1{{font-size:20px}}h2{{font-size:16px;margin-top:28px}}
+table{{border-collapse:collapse;min-width:560px}}th,td{{padding:4px 10px;border-bottom:1px solid #ddd;text-align:left}}
+.bar{{width:120px;height:10px;background:#eee;border-radius:5px;overflow:hidden}}.bar span{{display:block;height:100%}}
+.muted{{color:#777}}</style></head><body><h1>Model router dashboard</h1>
+<p class="muted">{len(records)} scored tasks, generated {date.today().isoformat()}. Scores weighted with a
+{cfg['scoring']['halfLifeDays']}-day half-life.</p>
+<h2>Scores by size / model / work</h2>{models}<h2>Scores over time</h2>{timeline}
+<h2>Quota now</h2>{quota}<h2>Planner calibration</h2>{calibration}</body></html>"""
+    DATA.mkdir(parents=True, exist_ok=True)
+    DASHBOARD.write_text(page, encoding="utf-8")
+    print(DASHBOARD)
+
+
+def cmd_route(args, cfg):
+    routed = route_plan(args.plan, cfg, args.escalate)
+    print(f"{routed['size']}: {routed['target']['cli']} / {routed['target']['model']} ({'; '.join(routed['reasons'])})")
+    print(routed["command"])
+
+
+def cmd_record(args, cfg):
+    print(record_score(args.plan, args.result, args.rounds, args.bugs, cfg, args.files, args.lines))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    route = sub.add_parser("route")
+    route.add_argument("plan")
+    route.add_argument("--escalate", action="store_true")
+    record = sub.add_parser("record")
+    record.add_argument("plan")
+    record.add_argument("--result", choices=["pass", "fail"], required=True)
+    record.add_argument("--rounds", type=int, default=0)
+    record.add_argument("--bugs", type=int, default=0)
+    record.add_argument("--files", type=int)
+    record.add_argument("--lines", type=int)
+    sub.add_parser("stats")
+    sub.add_parser("dashboard")
+    args = parser.parse_args()
+    handlers = {"route": cmd_route, "record": cmd_record, "stats": cmd_stats, "dashboard": cmd_dashboard}
+    handlers[args.cmd](args, load_config())
+
+
+if __name__ == "__main__":
+    main()
