@@ -1,0 +1,177 @@
+# claude-model-router
+
+A Claude Code plugin that load-balances coding work between **Claude** and **Gemini**.
+Claude plans; the router sends each approved plan to the cheapest model likely to do it well; an
+**independent, cross-model review** checks the result against the plan; every outcome is scored so routing
+improves over time. A dashboard app shows where your quota goes and which model is good at what.
+
+- [How it works](#how-it-works)
+- [Requirements](#requirements)
+- [Install](#install)
+- [Usage](#usage)
+- [Routing rules](#routing-rules)
+- [Review and scoring](#review-and-scoring)
+- [Configuration](#configuration)
+- [Dashboard](#dashboard)
+- [Repository layout](#repository-layout)
+- [Limitations](#limitations)
+
+## How it works
+
+```
+ you: "plan it: <task>"        Claude writes .plans/<task>.md with an Effort block (size, risk, work, tags)
+ you: "approved"           ->  pipeline starts in the background
+                               1. route     pick model by size + risk, past scores, quota left
+                               2. worktree  ../<repo>-<task> on branch ai/<task>, plan + confirmed learnings copied in
+                               3. implement routed model runs headless (agy or claude) and commits
+                               4. review    scope check -> reviewer from the OTHER model family -> Claude verifier
+                               5. score     result, fix rounds, confirmed bugs, time, tokens -> scores.jsonl
+ you: merge the branch, or "fix" / "escalate"
+```
+
+| Piece | What it does |
+|---|---|
+| `route.py` | Picks the implementer, writes a `## Routing` section into the plan, records scores, prints stats, writes a quick HTML report |
+| `review.py` | Free scope check, independent first-pass review, verifier pass, automatic scoring |
+| `pipeline.py` | Hands-off run: route, worktree, headless implementer, review, score, learning record |
+| `route-task` skill | Tells Claude when and how to run the scripts (`run`, `route`, `review`, `router stats`) |
+| `dashboard/` | .NET 10 API + Angular 22 app (Docker) with usage insights |
+
+## Requirements
+
+- [Claude Code](https://claude.com/claude-code) (`claude` on PATH, signed in)
+- [Antigravity CLI](https://antigravity.google) (`agy` on PATH, signed in) for Gemini and agy-hosted Claude models
+- Python 3.10+ and git
+- Optional: Docker (dashboard), .NET 10 SDK and Node 24 (dashboard development)
+
+The plan format comes from a `handoff-plan` skill (plan with Goal, Base, Files, Reuse, Steps, Effort, Done checklist).
+Any plan file with a `## Effort` block and a Done checklist works.
+
+## Install
+
+```powershell
+git clone https://github.com/Ibrahim-Hamada-Glab/claude-model-router.git
+claude plugin marketplace add ./claude-model-router
+claude plugin install model-router@softec-local
+```
+
+Restart Claude Code. On first run the router copies `routing.json` to
+`~/.claude/plugins/data/model-router/`, where your config and scores live (outside the plugin cache, so updates
+keep them).
+
+To update after pulling changes:
+
+```powershell
+claude plugin marketplace update softec-local
+claude plugin update model-router@softec-local
+```
+
+## Usage
+
+In a Claude Code session inside a git repo:
+
+| Say | Result |
+|---|---|
+| `plan it: <task>` | Claude writes `.plans/<task>.md` and stops for approval |
+| `approved` / `run <task>` | Full pipeline in the background; you get PASS/FAIL and the branch name |
+| `route <task>` | Only picks the model and prints the interactive command for you to run |
+| `review <task>` | Independent review of the current branch against the plan |
+| `fix them` / `escalate` | Another fix round, or re-route one size up |
+| `router stats` | Scores, time, tokens and planner calibration in the terminal |
+| `router dashboard` | Quick local HTML report |
+
+`<task>` is the plan's file name without `.md` (e.g. `.plans/trips-excel-export.md` -> `run trips-excel-export`).
+Reports land next to the plan as `<task>.review.md`.
+
+Scripts can also be run directly:
+
+```powershell
+python plugins/model-router/scripts/pipeline.py .plans/<task>.md --base main [--dry-run]
+python plugins/model-router/scripts/route.py route .plans/<task>.md
+python plugins/model-router/scripts/review.py .plans/<task>.md --base main --round 0
+python plugins/model-router/scripts/route.py stats
+```
+
+## Routing rules
+
+1. **Size**: the plan's Effort size (S, M, L, XL). `Risk: high` bumps it one size.
+2. **Scores**: if the chosen model's decayed average score (60-day half-life) is below 0.6 on the most specific
+   match with at least 3 samples (size + work + tag, then size + work, then size), the task moves up one size.
+3. **Quota**: each size has an ordered target list. The first target whose `agy usage` pool has at least 25% left
+   wins; the last target (Claude Code) is the fallback.
+4. **Exploration**: every 5th task of a size goes to a `candidates` model that has fewer than 3 scores.
+
+Default routes:
+
+| Size | First choice | Fallback |
+|---|---|---|
+| S, M | `agy` gemini-4-carbon-medium | `claude` claude-sonnet-5-5 |
+| L | `agy` claude-sonnet-5-5-high | `claude` claude-sonnet-5-5 |
+| XL | `agy` claude-opus-5-5-high | `claude` claude-opus-5-5 |
+
+## Review and scoring
+
+- **Scope check** (free): files changed outside the plan's Files list are flagged.
+- **First pass**: a fresh headless reviewer with no conversation context, from the other model family than the
+  implementer (Gemini in read-only `agy --mode plan` for Claude-written code, Claude Opus for Gemini-written code).
+  It checks the Done checklist, missing work, scope drift, ignored reuse and defects, with read-only access to the
+  repo and its sibling repos.
+- **Verifier**: a headless Claude tries to disprove each finding against the real code; only confirmed findings count.
+- **Score** = `1 - 0.25 x fix rounds - 0.1 x confirmed bugs` (fail = 0), recorded on PASS or after the last fix round.
+
+## Configuration
+
+`~/.claude/plugins/data/model-router/routing.json` overrides the plugin defaults key by key:
+
+| Key | Meaning |
+|---|---|
+| `routes.<size>` | Ordered targets `{cli, model, pool?}`; first with enough quota wins |
+| `candidates.<size>` | Models to explore |
+| `headless` / `clis` | Command templates for pipeline runs / interactive runs |
+| `reviewers` | First-pass reviewer models (`claude`, `agy`) |
+| `quota.minRemainingPct` | Quota threshold for agy pools (default 25) |
+| `scoring` | `minSamples`, `escalateBelow`, penalties, `halfLifeDays`, `exploreEvery` |
+| `sizeFileLimits` | Files per size, used by planner calibration |
+| `pipeline` | Branch prefix, timeout, implementer prompt |
+
+## Dashboard
+
+```powershell
+cd dashboard
+docker compose up -d --build
+```
+
+Open http://localhost:8085. The router data folder is mounted read-only (override with `ROUTER_DATA` and
+`DASHBOARD_PORT`). Tabs:
+
+- **Overview**: tasks, pass and first-pass rate, estimated Claude tokens saved, quota fallback and escalation rates, results per repo
+- **Models**: score, bugs per 100 lines, scope drift, time, tokens, lead time; heatmaps by work type and tag; exploration results
+- **Reviews**: first-pass reviewer precision (share of findings the verifier confirmed)
+- **Planning**: planned vs actual size
+- **Trends**: weekly score per model
+
+See [dashboard/README.md](dashboard/README.md) for local development.
+
+## Repository layout
+
+```
+.claude-plugin/marketplace.json      local marketplace (softec-local)
+plugins/model-router/
+  .claude-plugin/plugin.json
+  routing.json                       default config
+  scripts/route.py | review.py | pipeline.py
+  skills/route-task/SKILL.md
+dashboard/
+  backend/                           ASP.NET Core minimal API + Dockerfile
+  frontend/                          Angular app + nginx Dockerfile
+  docker-compose.yml
+```
+
+## Limitations
+
+- Headless implementers need permission to edit, build and commit. `agy --mode auto` is not available on every
+  account (agy then falls back to its default mode); adjust `headless` in `routing.json` if runs cannot write.
+- The first-pass review prompt carries a few project conventions (for example, tests are never committed);
+  edit `COMMON_RULES` in `review.py` for your own projects.
+- Time and token stats are captured only for pipeline runs, not interactive ones.
+- Merging the `ai/<task>` branch is always left to you.

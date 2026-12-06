@@ -16,7 +16,7 @@ Scripts: `R="${CLAUDE_PLUGIN_ROOT}/scripts"`. Config: `~/.claude/plugins/data/mo
      It routes, creates worktree `../<repo>-<task>` on branch `ai/<task>`, runs the model headless there
      (agy `--mode auto` / claude `--permission-mode auto`), appends confirmed past learnings (learn.py recall) to the worktree plan, records time + tokens, then runs the independent review, scores it and adds a learning record.
      Several plans can run in parallel (one worktree each). When done, relay the verdict in <=10 lines and say where the branch is.
-     Merging stays with the user (follow the worktree rules in AGENTS.md).
+     Merging stays with the user (follow your worktree rules, if any).
    - **Manual ("route <task>")**: `python "$R/route.py" route "<plan>"`, then tell the user the routed model and the interactive command. Do not run it.
 3. Routing logic (for explaining results): risk high bumps one size; a model whose decayed score (60-day half-life) is below 0.6
    on the most specific match with >=3 samples (size+work+tag, then size+work, then size) is skipped up one size;
@@ -32,7 +32,7 @@ Scripts: `R="${CLAUDE_PLUGIN_ROOT}/scripts"`. Config: `~/.claude/plugins/data/mo
    e. FAIL before round 2: fix the confirmed items (or re-route with `route.py route "<plan>" --escalate`), then repeat b with the next round.
 5. Reporting: `python "$R/route.py" stats` (scores per size/model/work, avg minutes/tokens, planner calibration) and
    `python "$R/route.py" dashboard` (writes a local HTML file and prints its path; open it in the browser).
-   Full dashboard app: `docker compose up -d` in `D:\Softec Projects\claude-model-router\dashboard`, then http://localhost:8085.
+   Full dashboard app: `docker compose up -d` in the `dashboard` folder of the claude-model-router repo, then http://localhost:8085.
 6. Manual score only when the review script could not run:
    `python "$R/route.py" record "<plan>" --result pass|fail --rounds N --bugs N [--files N --lines N]`.
    Score = 1 - 0.25 per fix round - 0.1 per confirmed bug (fail = 0).
