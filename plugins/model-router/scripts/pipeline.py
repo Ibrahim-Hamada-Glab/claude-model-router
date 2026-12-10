@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -121,16 +122,32 @@ def read_output(stdout_lines):
     return stdout, data if isinstance(data, dict) else {}
 
 
-def run_implementer(cfg, argv, worktree):
+def kill_tree(process):
+    """Stop the model and every process it started (builds, shells), not only the direct child."""
+    if process.poll() is not None:
+        return
+    if sys.platform == "win32":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True)
+    else:
+        os.killpg(process.pid, signal.SIGKILL)
+    if process.poll() is None:
+        process.kill()
+    process.wait()
+
+
+def run_implementer(cfg, argv, worktree, env=None):
     """Run the model, printing its tool steps as they finish; returns returncode, output, timing and parsed result."""
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as stderr_file:
+        # start_new_session gives the model its own process group on POSIX, so kill_tree reaches its children
         process = subprocess.Popen(argv, cwd=worktree, stdout=subprocess.PIPE, stderr=stderr_file, text=True,
-                                   encoding="utf-8", errors="replace", env=claude_env())
+                                   encoding="utf-8", errors="replace", env=env, start_new_session=True)
         timed_out = threading.Event()
 
         def kill_on_timeout():
-            timed_out.set()
-            process.kill()
+            # A run that already ended is a result, not a timeout
+            if process.poll() is None:
+                timed_out.set()
+                kill_tree(process)
 
         watchdog = threading.Timer(cfg["pipeline"]["timeoutSeconds"], kill_on_timeout)
         watchdog.start()
@@ -140,9 +157,7 @@ def run_implementer(cfg, argv, worktree):
         finally:
             watchdog.cancel()
             # Reading or printing progress can fail; never leave the model running in the worktree
-            if process.poll() is None:
-                process.kill()
-                process.wait()
+            kill_tree(process)
         if timed_out.is_set():
             return {"timeout": True}
         stderr_file.seek(0)
@@ -258,7 +273,8 @@ def main():
             setup_problems.append(f"{target['cli']}: CLI not installed")
             continue
         print("implementer: " + " ".join(argv))
-        run = run_implementer(cfg, argv, worktree)
+        # Only claude needs the clean sign-in environment; other CLIs keep their own
+        run = run_implementer(cfg, argv, worktree, claude_env() if target["cli"] == "claude" else None)
         if run["timeout"]:
             print(record_score(worktree_plan, "fail", 0, 0, cfg))
             record_learning(repo, info, "failure", "none", f"{target['model']} timed out after "

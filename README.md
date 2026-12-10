@@ -105,7 +105,8 @@ python plugins/model-router/scripts/route.py doctor --repo . --base main --task 
    stays unknown.
 4. **Best score**: otherwise the model with the highest decayed average score (60-day half-life) wins, on the most
    specific match with at least 3 samples (size + work + tag, then size + work, then size). With no scores yet, the
-   first in config order wins. If the winner scores below 0.6, the task moves up one size.
+   first in config order wins. If the winner scores below 0.6, an unscored model of that size is tried first;
+   with none left, the task moves up one size.
 5. **Forced**: `--target <cli>:<model>` on `route.py route` or `pipeline.py` skips the rules above. The run is scored
    with route kind `forced`: it shows in stats but never picks or skips a model, and the pipeline does not fall back.
 

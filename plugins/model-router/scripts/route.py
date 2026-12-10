@@ -205,14 +205,19 @@ def available_targets(cfg, size, pools):
     return targets
 
 
+def first_unscored(cfg, size, targets, records):
+    """First available model, in config order, with fewer than minSamples scores at this size."""
+    return next((t for t in targets
+                 if sum(1 for r in records if r["size"] == size and r["model"] == t["model"])
+                 < cfg["scoring"]["minSamples"]), None)
+
+
 def pick_unscored(cfg, size, targets, records):
     """Every exploreEvery-th task of a size goes to an available model with fewer than minSamples scores."""
     routed = sum(1 for r in records if r["size"] == size)
     if (routed + 1) % cfg["scoring"]["exploreEvery"]:
         return None
-    return next((t for t in targets
-                 if sum(1 for r in records if r["size"] == size and r["model"] == t["model"])
-                 < cfg["scoring"]["minSamples"]), None)
+    return first_unscored(cfg, size, targets, records)
 
 
 def pick_best(targets, records, size, info, cfg):
@@ -231,8 +236,9 @@ def pick_best(targets, records, size, info, cfg):
 def parse_target(text, cfg):
     """'cli:model' from --target, checked against the configured CLIs."""
     cli, _, model = text.partition(":")
-    if cli not in cfg["headless"] or not model:
-        sys.exit(f"--target must be <cli>:<model> with cli one of {', '.join(cfg['headless'])}, got '{text}'")
+    clis = [name for name in cfg["headless"] if name in cfg["clis"]]
+    if cli not in clis or not model:
+        sys.exit(f"--target must be <cli>:<model> with cli one of {', '.join(clis)}, got '{text}'")
     return {"cli": cli, "model": model}
 
 
@@ -286,6 +292,14 @@ def select_target(cfg, info, level, reasons, kinds):
             kinds.append("exploring")
             return size, explore
         target, avg, n, label = pick_best(targets, records, size, info, cfg)
+        if avg is not None and avg < cfg["scoring"]["escalateBelow"]:
+            # A weak best score is no reason to skip a model nobody has scored yet at this size
+            unknown = first_unscored(cfg, size, targets, records)
+            if unknown:
+                reasons.append(f"{target['model']} scores {avg:.2f} ({label}, n={n}) on {size}; "
+                               f"trying unscored {unknown['model']} first")
+                kinds.append("exploring")
+                return size, unknown
         if avg is not None and avg < cfg["scoring"]["escalateBelow"] and level < len(sizes) - 1:
             reasons.append(f"{target['model']} scores {avg:.2f} ({label}, n={n}) on {size}, up one size")
             level += 1
