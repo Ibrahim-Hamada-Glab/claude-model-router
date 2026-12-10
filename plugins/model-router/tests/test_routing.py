@@ -129,6 +129,14 @@ class KillTreeTests(unittest.TestCase):
 
 
 class RunImplementerTests(unittest.TestCase):
+    def test_progress_error_stops_the_model_at_once(self):
+        started = time.monotonic()
+        with mock.patch.object(pipeline, "read_output", side_effect=UnicodeEncodeError("cp1252", "x", 0, 1, "test")):
+            with self.assertRaises(UnicodeEncodeError):
+                pipeline.run_implementer({"pipeline": {"timeoutSeconds": 45}},
+                                         [sys.executable, "-c", "import time; time.sleep(60)"], ".")
+        self.assertLess(time.monotonic() - started, 30)
+
     def test_leftover_process_holding_the_pipe_is_stopped_without_waiting_for_the_timeout(self):
         grandchild = "import time; time.sleep(60)"
         child = ("import subprocess, sys; "

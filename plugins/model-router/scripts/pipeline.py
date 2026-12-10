@@ -125,6 +125,8 @@ def read_output(stdout_lines):
 # Windows process rights needed to put the model in a job object
 PROCESS_TERMINATE = 0x0001
 PROCESS_SET_QUOTA = 0x0100
+# After the tree is stopped the pipe closes at once; this only guards against a process that escaped the kill
+READER_JOIN_SECONDS = 30
 
 
 def open_job(process):
@@ -198,6 +200,8 @@ def run_implementer(cfg, argv, worktree, env=None):
                 output["stdout"], output["data"] = read_output(process.stdout)
             except Exception as e:  # re-raised on the main thread after cleanup
                 output["error"] = e
+                # Nothing reads the pipe any more: stop the model now instead of at the timeout
+                kill_tree(process, job)
 
         def kill_on_timeout():
             # A run that already ended is a result, not a timeout
@@ -213,15 +217,19 @@ def run_implementer(cfg, argv, worktree, env=None):
             returncode = process.wait()
         finally:
             watchdog.cancel()
+            watchdog.join()  # a timeout callback already running must finish before the job is closed
             # Leftover processes would keep editing the worktree and hold the output pipe open
             kill_tree(process, job)
+            reader.join(READER_JOIN_SECONDS)
             close_job(job)
-            reader.join()
         if "error" in output:
             raise output["error"]
         if timed_out.is_set():
             return {"timeout": True}
-        stdout, data = output["stdout"], output["data"]
+        if reader.is_alive():
+            print(f"warning: implementer output still open after {READER_JOIN_SECONDS}s; "
+                  "a process outside its tree holds the pipe", file=sys.stderr)
+        stdout, data = output.get("stdout", ""), output.get("data", {})
         stderr_file.seek(0)
         stderr = stderr_file.read().strip()
     usage = data.get("usage") or {}
