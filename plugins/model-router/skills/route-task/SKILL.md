@@ -1,6 +1,6 @@
 ---
 name: route-task
-description: Use when the user says "route TASK", "run TASK", "pipeline TASK", "which model should implement this", "router stats" or "router dashboard", or right after a handoff plan is approved. Picks the Antigravity (agy) or Claude Code model for .plans/TASK.md from its Effort size/work/tags, quota left and past review scores; can run the whole implement + independent cross-model review + scoring pipeline in a worktree.
+description: Use when the user says "route TASK", "run TASK", "pipeline TASK", "quick TASK TEXT", "which model should implement this", "router stats" or "router dashboard", or right after a handoff plan is approved. Picks the Antigravity (agy) or Claude Code model for .plans/TASK.md from its Effort size/work/tags, quota left and past review scores; can run the whole implement + independent cross-model review + scoring pipeline in a worktree.
 ---
 
 # Route an approved plan to an implementer model
@@ -19,13 +19,17 @@ Scripts: `R="${CLAUDE_PLUGIN_ROOT}/scripts"`. Config: `~/.claude/plugins/data/mo
      Several plans can run in parallel (one worktree each). When done, relay the verdict in <=10 lines and say where the branch is.
      Merging stays with the user (follow your worktree rules, if any).
    - **Manual ("route <task>")**: `python "$R/route.py" route "<plan>"`, then tell the user the routed model and the interactive command. Do not run it.
-3. Routing logic (for explaining results): risk high bumps one size. A size's models are its `routes` plus `candidates`
+3. Quick task (`quick <text>` / `route quick <text>`): when the user says `quick <text>` / `route quick <text>`, run in the
+   background `python "$R/quick.py" "<text>" --done "<item>" ...` with 1-3 `--done` items written from the request; add
+   `--size M` only for 3-5 files. Never use it for debugging, investigations or anything needing back-and-forth; never for
+   L/XL (write a handoff plan instead). Relay the result like a pipeline run.
+4. Routing logic (for explaining results): risk high bumps one size. A size's models are its `routes` plus `candidates`
    with enough quota (25% in `agy usage`; Claude has no pool). Every 5th task of a size goes to one of them with <3 scores,
    so no model stays unknown. Otherwise the highest decayed score (60-day half-life, most specific match with >=3 samples:
    size+work+tag, then size+work, then size) wins; with no scores yet, the first in config order. If the winner scores
    below 0.6, an unscored model of that size is tried first, else the task moves up one size. `--target <cli>:<model>` (route.py route / pipeline.py) skips all of this:
    the run is scored with route kind `forced`, shown in stats, but never used to pick or skip a model; pipeline uses no fallback.
-4. Review ("review <task>", or after a manual run; `review-plan` delegates here):
+5. Review ("review <task>", or after a manual run; `review-plan` delegates here):
    a. `review.py` runs the plan's `- Build:` command first (or the first backticked build command in the plan). A failed build
       is a fix round (BUILD_FAIL, no review tokens spent): fix it, then review again with the next round.
    b. In the background: `python "$R/review.py" "<plan>" --base <Base ref> --round <fix rounds done, 0 first>`.
@@ -37,14 +41,14 @@ Scripts: `R="${CLAUDE_PLUGIN_ROOT}/scripts"`. Config: `~/.claude/plugins/data/mo
    e. FAIL before round 2: fix the confirmed items (or re-route with `route.py route "<plan>" --escalate`), then repeat b with the next round.
    f. Setup failures (sign-in, quota, permission denials, missing CLI) are never scored: the pipeline resets the worktree and
       retries once on the size's fallback target. If both fail, nothing is scored; tell the user what to fix.
-5. Pre-flight only: `python "$R/route.py" doctor --repo <repo> --base <ref> [--task <task>]`.
-6. Reporting: `python "$R/route.py" stats` (scores per size/model/work, avg minutes/tokens, planner calibration) and
+6. Pre-flight only: `python "$R/route.py" doctor --repo <repo> --base <ref> [--task <task>]`.
+7. Reporting: `python "$R/route.py" stats` (scores per size/model/work, avg minutes/tokens, planner calibration) and
    `python "$R/route.py" dashboard` (writes a local HTML file and prints its path; open it in the browser).
    Full dashboard app: `docker compose up -d` in the `dashboard` folder of the claude-model-router repo, then http://localhost:8085.
-7. Manual score only when the review script could not run:
+8. Manual score only when the review script could not run:
    `python "$R/route.py" record "<plan>" --result pass|fail --rounds N --bugs N [--files N --lines N]`.
    Score = 1 - 0.25 per fix round - 0.1 per confirmed bug (fail = 0).
-8. Trying another model: add it to `candidates.<size>` (or `routes.<size>`) in the data-folder routing.json; it is explored
+9. Trying another model: add it to `candidates.<size>` (or `routes.<size>`) in the data-folder routing.json; it is explored
    until it has 3 scores, then competes on score, e.g.
    `{"cli": "agy", "model": "gemini-4-neon-high", "pool": "Gemini Models"}`.
 

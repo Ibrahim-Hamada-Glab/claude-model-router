@@ -1,6 +1,6 @@
 {
   "name": "model-router",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Routes an approved .plans/<task>.md to Gemini or Claude by its Effort size; review stays with Claude.",
   "author": { "name": "Softec" }
 }

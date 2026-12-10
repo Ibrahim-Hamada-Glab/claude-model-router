@@ -77,6 +77,7 @@ In a Claude Code session inside a git repo:
 |---|---|
 | `plan it: <task>` | Claude writes `.plans/<task>.md` and stops for approval |
 | `approved` / `run <task>` | Full pipeline in the background; you get PASS/FAIL and the branch name |
+| `quick <task text>` | One-line task: writes `.plans/quick-<slug>.md` and runs the full pipeline (size S/M only) |
 | `route <task>` | Only picks the model and prints the interactive command for you to run |
 | `review <task>` | Independent review of the current branch against the plan |
 | `fix them` / `escalate` | Another fix round, or re-route one size up |
@@ -90,6 +91,7 @@ Scripts can also be run directly:
 
 ```powershell
 python plugins/model-router/scripts/pipeline.py .plans/<task>.md --base main [--dry-run]
+python plugins/model-router/scripts/quick.py "<task>" [--size M] [--done "..."] [--dry-run]
 python plugins/model-router/scripts/route.py route .plans/<task>.md
 python plugins/model-router/scripts/review.py .plans/<task>.md --base main --round 0
 python plugins/model-router/scripts/route.py stats

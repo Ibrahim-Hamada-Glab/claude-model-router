@@ -1,4 +1,5 @@
 """Routing, --target and environment helpers. Run: python -m unittest discover -s plugins/model-router/tests"""
+import io
 import os
 import subprocess
 import sys
@@ -10,6 +11,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import pipeline  # noqa: E402
+import quick  # noqa: E402
 import route  # noqa: E402
 
 CFG = {
@@ -258,6 +260,136 @@ class PluginVersionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(route, "PLUGIN_JSON", Path(tmp) / "missing.json"):
                 self.assertEqual(route.plugin_version(), "unknown")
+
+
+class QuickTests(unittest.TestCase):
+    def test_slugify_formats_cuts_and_rejects_empty(self):
+        self.assertEqual("quick-add-excel-export-to-trips-page",
+                         quick.slugify("Add Excel export to Trips page!"))
+        long_text = " ".join(f"feature{i}" for i in range(20))
+        slug = quick.slugify(long_text)
+        self.assertTrue(slug.startswith(quick.QUICK_PREFIX))
+        self.assertEqual(quick.SLUG_MAX, len(slug))
+        short_twenty = quick.slugify(" ".join(f"w{i}" for i in range(20)))
+        self.assertEqual("quick-w0-w1-w2-w3-w4-w5", short_twenty)
+        with self.assertRaises(SystemExit):
+            quick.slugify("")
+        with self.assertRaises(SystemExit):
+            quick.slugify("!!! ???")
+
+    def test_guess_risk_matches_whole_words(self):
+        self.assertEqual("high", quick.guess_risk("fix auth token refresh"))
+        self.assertEqual("low", quick.guess_risk("rename DTO field"))
+        self.assertEqual("low", quick.guess_risk("author"))
+
+    def test_guess_work_classifies_task(self):
+        self.assertEqual("bugfix", quick.guess_work("fix crash in mapper"))
+        self.assertEqual("refactor", quick.guess_work("rename X to Y"))
+        self.assertEqual("feature", quick.guess_work("add column"))
+
+    def test_detect_tags_and_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self.assertEqual([], quick.detect_tags(repo))
+            self.assertIsNone(quick.detect_build(repo))
+            (repo / "App.sln").write_text("", encoding="utf-8")
+            (repo / "angular.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(["angular", "dotnet"], quick.detect_tags(repo))
+            self.assertEqual("dotnet build App.sln", quick.detect_build(repo))
+
+    def test_plan_text_parses_via_route_plan_info(self):
+        text = quick.plan_text(
+            task="Add export button",
+            slug="quick-add-export-button",
+            base="master",
+            size="S",
+            risk="low",
+            work="feature",
+            tags=["angular", "dotnet"],
+            build="dotnet build App.sln",
+            done=["Export button renders"],
+        )
+        info = route.plan_info(text)
+        self.assertEqual("S", info["planned_size"])
+        self.assertEqual("low", info["risk"])
+        self.assertEqual("feature", info["work"])
+        self.assertEqual(["angular", "dotnet"], info["tags"])
+        self.assertEqual("dotnet build App.sln", info["build"])
+        self.assertIn("1. Export button renders\n2. dotnet build App.sln passes", text)
+
+        no_build = quick.plan_text(
+            task="Update README",
+            slug="quick-update-readme",
+            base="master",
+            size="S",
+            risk="low",
+            work="feature",
+            tags=[],
+            build=None,
+            done=[],
+        )
+        self.assertIsNone(route.plan_info(no_build)["build"])
+        self.assertIn("- Tags: none", no_build)
+        self.assertIn("1. Update README\n", no_build)
+
+    def test_unique_slug_increments_when_plan_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            (repo / ".plans").mkdir(parents=True)
+            (repo / ".plans" / "quick-add-col.md").write_text("# Plan", encoding="utf-8")
+            with mock.patch.object(quick, "branch_exists", return_value=False), \
+                    mock.patch.object(quick, "load_config", return_value={"pipeline": {"branchPrefix": "ai/"}}):
+                self.assertEqual("quick-add-col-2", quick.unique_slug(repo, "quick-add-col"))
+
+    def test_rejects_large_sizes_without_writing_plan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad_size in ("L", "XL"):
+                stderr = io.StringIO()
+                with mock.patch.object(sys, "argv", ["quick.py", "big refactor", "--repo", tmp, "--size", bad_size]), \
+                        mock.patch("sys.stderr", stderr):
+                    with self.assertRaises(SystemExit) as ctx:
+                        quick.main()
+                self.assertNotEqual(0, ctx.exception.code)
+                self.assertIn("write a handoff plan for L/XL work", stderr.getvalue())
+                self.assertFalse((Path(tmp) / ".plans").exists())
+
+    def test_main_writes_plan_and_invokes_pipeline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            calls = []
+
+            def fake_git(args, cwd):
+                if args == ["rev-parse", "--show-toplevel"]:
+                    return str(repo) + "\n"
+                if args == ["rev-parse", "--abbrev-ref", "HEAD"]:
+                    return "main\n"
+                raise SystemExit(1)
+
+            def fake_run(cmd):
+                calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0)
+
+            stdout = io.StringIO()
+            argv = ["quick.py", "Fix null crash", "--repo", str(repo), "--tags", "dotnet",
+                    "--build", "dotnet build", "--done", "No crash on null", "--dry-run"]
+            with mock.patch.object(sys, "argv", argv), \
+                    mock.patch.object(quick, "git", side_effect=fake_git), \
+                    mock.patch.object(quick, "ensure_plans_excluded"), \
+                    mock.patch.object(quick, "load_config", return_value={"pipeline": {"branchPrefix": "ai/"}}), \
+                    mock.patch.object(subprocess, "run", side_effect=fake_run), \
+                    mock.patch("sys.stdout", stdout):
+                with self.assertRaises(SystemExit) as ctx:
+                    quick.main()
+            self.assertEqual(0, ctx.exception.code)
+            plan = repo / ".plans" / "quick-fix-null-crash.md"
+            self.assertTrue(plan.exists())
+            info = route.plan_info(plan.read_text(encoding="utf-8"))
+            self.assertEqual(("S", "low", "bugfix", ["dotnet"], "dotnet build"),
+                             (info["planned_size"], info["risk"], info["work"], info["tags"], info["build"]))
+            self.assertEqual(1, len(calls))
+            self.assertIn("--dry-run", calls[0])
+            self.assertIn("main", calls[0])
 
 
 if __name__ == "__main__":
