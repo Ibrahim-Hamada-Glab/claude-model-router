@@ -33,6 +33,9 @@ MEMORY_HEADER = "## Decisions from memory (auto-matched)"
 MEMORY_TYPES = {"project", "feedback"}
 MEMORY_MAX_CHARS = 1500
 MEMORY_BODY_CHARS = 400
+MEMORY_DESCRIPTION_CHARS = 300
+# Frontmatter is the block between a first line of `---` and the next line that is only `---`
+FRONTMATTER_RE = re.compile(r"\A---[ \t]*\n(.*?)\n---[ \t]*(?:\n|\Z)(.*)\Z", re.S)
 MIN_WORD_LEN = 3
 WORK_TO_TYPE = {"bugfix": "bugfix", "refactor": "refactor", "feature": "feature", "boilerplate": "feature"}
 FIELD_LIMIT = 200
@@ -79,23 +82,33 @@ def memory_dirs(repo):
 
 
 def read_memory(path):
-    """name, description, type and body of a memory file; None when it has no frontmatter."""
-    parts = path.read_text(encoding="utf-8-sig").split("---", 2)
-    if len(parts) < 3:
+    """name, description, type and body of a memory file; None when it is unreadable or has no frontmatter."""
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as e:
+        # The worktree already exists: a bad memory file must not abort the run and strand it
+        print(f"warning: skipping memory {path.name}: {e}", file=sys.stderr)
         return None
-    fields = dict(re.findall(r"^\s*(name|description|type):\s*(.+?)\s*$", parts[1], re.M))
+    match = FRONTMATTER_RE.match(text.replace("\r\n", "\n"))
+    if not match:
+        return None
+    fields = dict(re.findall(r"^\s*(name|description|type):\s*(.+?)\s*$", match.group(1), re.M))
     if "name" not in fields:
         return None
     return {"name": fields["name"].strip("\"'"), "description": fields.get("description", "").strip("\"'"),
-            "type": fields.get("type", ""), "body": parts[2].strip()}
+            "type": fields.get("type", ""), "body": match.group(2).strip()}
 
 
 def matching_memories(folders, keywords, plan_text):
-    """Decision memories sharing a keyword with the task, best match first, skipping ones the plan already cites."""
-    scored = []
-    for path in sorted(p for folder in folders for p in folder.glob("*.md")):
+    """Decision memories sharing a keyword with the task, best match first, skipping ones the plan already cites
+    (as `name` in backticks). The same name in several folders counts once; the closest folder wins."""
+    scored, seen = [], set()
+    for path in (p for folder in folders for p in sorted(folder.glob("*.md"))):
         memory = read_memory(path)
-        if not memory or memory["type"] not in MEMORY_TYPES or memory["name"] in plan_text:
+        if not memory or memory["name"] in seen:
+            continue
+        seen.add(memory["name"])
+        if memory["type"] not in MEMORY_TYPES or f"`{memory['name']}`" in plan_text:
             continue
         hits = len(keywords & words(f"{memory['name']} {memory['description']}"))
         if hits:
@@ -111,9 +124,10 @@ def add_memory_decisions(repo, plan, tags):
     plan_text = plan.read_text(encoding="utf-8-sig")
     lines, used = [], 0
     for memory in matching_memories(folders, words(" ".join([repo.name, *tags])), plan_text):
-        entry = f"- `{memory['name']}`: {memory['description']}\n  {memory['body'][:MEMORY_BODY_CHARS]}\n"
+        entry = (f"- `{memory['name']}`: {memory['description'][:MEMORY_DESCRIPTION_CHARS]}\n"
+                 f"  {memory['body'][:MEMORY_BODY_CHARS]}\n")
         if used + len(entry) > MEMORY_MAX_CHARS:
-            break
+            continue  # a smaller, lower-ranked match may still fit
         lines.append(entry)
         used += len(entry)
     if lines:

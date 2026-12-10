@@ -158,6 +158,54 @@ class MemoryDecisionTests(unittest.TestCase):
             self.assertIn(pipeline.MEMORY_HEADER, text)
             self.assertLessEqual(len(text.split(pipeline.MEMORY_HEADER, 1)[1]), pipeline.MEMORY_MAX_CHARS + 200)
 
+    def test_unreadable_file_is_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "bad.md").write_bytes(b"---\nname: bad\ndescription: couchbase \xff\xfe\n---\n")
+            self.write(folder, "good-couchbase", "project", "Couchbase decision")
+            found = pipeline.matching_memories([folder], pipeline.words("couchbase"), "")
+            self.assertEqual(["good-couchbase"], [m["name"] for m in found])
+
+    def test_only_backticked_name_counts_as_cited(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            self.write(folder, "couchbase", "project", "Couchbase decision")
+            found = pipeline.matching_memories([folder], pipeline.words("couchbase"), "Read couchbase docs")
+            self.assertEqual(["couchbase"], [m["name"] for m in found])
+            self.assertEqual([], pipeline.matching_memories([folder], pipeline.words("couchbase"), "- `couchbase`: x"))
+
+    def test_same_name_in_two_folders_counts_once_closest_wins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            near, far = Path(tmp) / "near", Path(tmp) / "far"
+            near.mkdir()
+            far.mkdir()
+            self.write(near, "couchbase-rule", "project", "Couchbase near copy")
+            self.write(far, "couchbase-rule", "project", "Couchbase far copy")
+            found = pipeline.matching_memories([near, far], pipeline.words("couchbase"), "")
+            self.assertEqual(["Couchbase near copy"], [m["description"] for m in found])
+
+    def test_oversized_entry_does_not_drop_smaller_ones(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder, plan = Path(tmp) / "memory", Path(tmp) / "plan.md"
+            folder.mkdir()
+            plan.write_text("# Plan\n", encoding="utf-8")
+            for i in range(3):
+                self.write(folder, f"couchbase-big-{i}", "project", "Couchbase export reports " + "x" * 300)
+            self.write(folder, "couchbase-small", "project", "Couchbase")
+            with mock.patch.object(pipeline, "memory_dirs", return_value=[folder]), \
+                    mock.patch.object(pipeline, "MEMORY_MAX_CHARS", 900):
+                pipeline.add_memory_decisions(Path(tmp) / "repo", plan, ["couchbase", "export", "reports"])
+            self.assertIn("`couchbase-small`", plan.read_text(encoding="utf-8"))
+
+    def test_frontmatter_is_anchored_to_delimiter_lines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dashed, ruled = Path(tmp) / "dashed.md", Path(tmp) / "ruled.md"
+            dashed.write_text("---\nname: dashed\ndescription: a --- b\nmetadata:\n  type: project\n---\nBody\n",
+                              encoding="utf-8")
+            ruled.write_text("Intro\n---\nname: ruled\n---\nText\n", encoding="utf-8")
+            self.assertEqual("project", pipeline.read_memory(dashed)["type"])
+            self.assertIsNone(pipeline.read_memory(ruled))
+
     def test_no_section_when_nothing_matches(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder, plan = Path(tmp) / "memory", Path(tmp) / "plan.md"
