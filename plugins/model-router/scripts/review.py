@@ -40,7 +40,6 @@ COMMON_RULES = """Project rules:
 - Report real defects only, with severity (high/medium/low), file:line and a concrete failing scenario. No style nits, no praise.
 - Do not assume code is correct because it looks plausible; check the logic and the math. Do not invent findings.
 - `direction: ltr; unicode-bidi: bidi-override` is an intentional system-wide convention; never report it.
-- Added or changed test files/projects in the diff (*Tests.cs, *.spec.ts, *.test.*, a Tests/ project) are a high finding: tests are never committed.
 - You have read-only access. The current directory is the repository; sibling repositories (shared libraries,
   services sharing the same tables) are in the parent folder and readable too. You cannot run builds or tests.
 """

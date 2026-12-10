@@ -184,7 +184,7 @@ dashboard/
 
 - Headless implementers need permission to edit, build and commit. `agy --mode auto` is not available on every
   account (agy then falls back to its default mode); adjust `headless` in `routing.json` if runs cannot write.
-- The first-pass review prompt carries a few project conventions (for example, tests are never committed);
+- The first-pass review prompt carries a few project conventions (for example, the intentional bidi-override CSS);
   edit `COMMON_RULES` in `review.py` for your own projects.
 - Time and token stats are captured only for pipeline runs, not interactive ones.
 - Merging the `ai/<task>` branch is always left to you.
