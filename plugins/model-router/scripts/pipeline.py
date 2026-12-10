@@ -15,6 +15,8 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -29,6 +31,11 @@ AUTH_MARKERS = ("oauth", "not logged in", "login required", "please log in", "pl
                 "unauthorized", "invalid api key", "authentication failed", "authentication_error")
 QUOTA_MARKERS = ("quota", "rate limit", "rate_limit", "resource_exhausted", "usage limit", "limit reached",
                  "too many requests", "overloaded")
+# Tool parameters worth showing in a live progress line, first match wins
+STEP_DETAIL_KEYS = ("CommandLine", "TargetFile", "AbsolutePath", "FilePath", "file_path", "path", "Query")
+STEP_DETAIL_LIMIT = 120
+# agy exits 0 and reports a blocked tool only in the model's reply; the phrase is agy's own error text
+HOOK_DENIAL_MARKERS = ("denied by pre-tool hook",)
 
 
 def learn(*args):
@@ -77,23 +84,71 @@ def implementer_argv(cfg, target, prompt):
     return [found, *argv[1:]] if found else None
 
 
+def step_line(step):
+    """One progress line for a finished agy tool step, or None for other steps."""
+    if step.get("state") != "DONE" or step.get("step_type") != "tool":
+        return None
+    params = (step.get("tool_info") or {}).get("parameters") or {}
+    detail = next((str(params[key]) for key in STEP_DETAIL_KEYS if params.get(key)), "")
+    seconds = step.get("duration_seconds")
+    took = f" ({seconds:.0f}s)" if isinstance(seconds, (int, float)) else ""
+    return f"  [implementer] {step.get('tool_name') or 'tool'} {detail[:STEP_DETAIL_LIMIT]}{took}".rstrip()
+
+
+def read_output(stdout_lines):
+    """Parse the CLI output: stream-json (one event per line, prints tool steps live) or a single JSON object."""
+    lines, data = [], {}
+    for line in stdout_lines:
+        lines.append(line)
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("event") == "step_update":
+            progress = step_line(event.get("step_update") or {})
+            if progress:
+                print(progress, flush=True)
+        elif event.get("event") == "result":
+            data = event.get("result") or {}
+    stdout = "".join(lines)
+    if not data:
+        try:
+            data = json.loads(stdout)
+        except json.JSONDecodeError:
+            data = {}
+    return stdout, data if isinstance(data, dict) else {}
+
+
 def run_implementer(cfg, argv, worktree):
-    """Run the model; returns a dict with returncode, output, timing and the parsed JSON (if any)."""
-    try:
-        result = subprocess.run(argv, cwd=worktree, capture_output=True, text=True, encoding="utf-8",
-                                errors="replace", timeout=cfg["pipeline"]["timeoutSeconds"])
-    except subprocess.TimeoutExpired:
-        return {"timeout": True}
-    try:
-        data = json.loads(result.stdout)
-    except json.JSONDecodeError:
-        data = {}
+    """Run the model, printing its tool steps as they finish; returns returncode, output, timing and parsed result."""
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as stderr_file:
+        process = subprocess.Popen(argv, cwd=worktree, stdout=subprocess.PIPE, stderr=stderr_file, text=True,
+                                   encoding="utf-8", errors="replace")
+        timed_out = threading.Event()
+
+        def kill_on_timeout():
+            timed_out.set()
+            process.kill()
+
+        watchdog = threading.Timer(cfg["pipeline"]["timeoutSeconds"], kill_on_timeout)
+        watchdog.start()
+        try:
+            stdout, data = read_output(process.stdout)
+            returncode = process.wait()
+        finally:
+            watchdog.cancel()
+        if timed_out.is_set():
+            return {"timeout": True}
+        stderr_file.seek(0)
+        stderr = stderr_file.read().strip()
     usage = data.get("usage") or {}
     return {
         "timeout": False,
-        "returncode": result.returncode,
-        "stderr": result.stderr.strip(),
-        "response": str(data.get("response") or data.get("result") or result.stdout[-2000:]),
+        "returncode": returncode,
+        "stderr": stderr,
+        "response": str(data.get("response") or data.get("result") or stdout[-2000:]),
         "data": data,
         "seconds": data.get("duration_seconds") or (data.get("duration_ms") or 0) / 1000 or None,
         "tokens": usage.get("total_tokens") or (usage.get("input_tokens", 0) + usage.get("output_tokens", 0)) or None,
@@ -111,6 +166,8 @@ def setup_failure(run, commits):
         return "quota"
     if commits == 0 and (run["data"].get("denied_actions") or run["data"].get("permission_denials")):
         return "permission denied"
+    if commits == 0 and any(marker in (run["response"] or "").lower() for marker in HOOK_DENIAL_MARKERS):
+        return "tool call denied by hook"
     return None
 
 

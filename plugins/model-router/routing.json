@@ -8,7 +8,7 @@
     "claude": "claude --model {model} \"{prompt}\""
   },
   "headless": {
-    "agy":    ["agy", "--mode", "auto", "--model", "{model}", "--output-format", "json", "-p", "{prompt}"],
+    "agy":    ["agy", "--mode", "auto", "--model", "{model}", "--output-format", "stream-json", "-p", "{prompt}"],
     "claude": ["claude", "-p", "--model", "{model}", "--permission-mode", "auto", "--output-format", "json", "{prompt}"]
   },
   "pipeline": {
