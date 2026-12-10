@@ -1,6 +1,6 @@
 ---
 name: route-task
-description: Use when the user says "route <task>", "run <task>", "pipeline <task>", "which model should implement this", "router stats" or "router dashboard", or right after a handoff plan is approved. Picks the Antigravity (agy) or Claude Code model for .plans/<task>.md from its Effort size/work/tags, quota left and past review scores; can run the whole implement + independent cross-model review + scoring pipeline in a worktree.
+description: Use when the user says "route TASK", "run TASK", "pipeline TASK", "which model should implement this", "router stats" or "router dashboard", or right after a handoff plan is approved. Picks the Antigravity (agy) or Claude Code model for .plans/TASK.md from its Effort size/work/tags, quota left and past review scores; can run the whole implement + independent cross-model review + scoring pipeline in a worktree.
 ---
 
 # Route an approved plan to an implementer model
