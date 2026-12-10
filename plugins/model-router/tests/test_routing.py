@@ -250,5 +250,15 @@ def pid_alive(pid):
         return False
 
 
+class PluginVersionTests(unittest.TestCase):
+    def test_real_plugin_json_has_semver(self):
+        self.assertRegex(route.plugin_version(), r"^\d+\.\d+\.\d+$")
+
+    def test_missing_plugin_json_gives_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(route, "PLUGIN_JSON", Path(tmp) / "missing.json"):
+                self.assertEqual(route.plugin_version(), "unknown")
+
+
 if __name__ == "__main__":
     unittest.main()
