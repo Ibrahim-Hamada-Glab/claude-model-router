@@ -122,14 +122,62 @@ def read_output(stdout_lines):
     return stdout, data if isinstance(data, dict) else {}
 
 
-def kill_tree(process):
-    """Stop the model and every process it started (builds, shells), not only the direct child."""
-    if process.poll() is not None:
-        return
+# Windows process rights needed to put the model in a job object
+PROCESS_TERMINATE = 0x0001
+PROCESS_SET_QUOTA = 0x0100
+
+
+def open_job(process):
+    """Windows: a job object holding the model, so its whole tree can be stopped even after the model exits.
+    Processes started in the instant before the assignment are not in the job; taskkill /T covers those."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        return None
+    handle = kernel32.OpenProcess(PROCESS_TERMINATE | PROCESS_SET_QUOTA, False, process.pid)
+    assigned = bool(handle) and kernel32.AssignProcessToJobObject(job, handle)
+    if handle:
+        kernel32.CloseHandle(handle)
+    if not assigned:
+        kernel32.CloseHandle(job)
+        return None
+    return job
+
+
+def close_job(job):
+    if job:
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle(job)
+
+
+def kill_tree(process, job=None):
+    """Stop the model and every process it started (builds, shells), even when the model already exited."""
+    if job:
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.TerminateJobObject(job, 1)
     if sys.platform == "win32":
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True)
+        if process.poll() is None:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True)
     else:
-        os.killpg(process.pid, signal.SIGKILL)
+        # The process group outlives its leader, so this reaches children left behind after the model exits
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
     if process.poll() is None:
         process.kill()
     process.wait()
@@ -141,25 +189,39 @@ def run_implementer(cfg, argv, worktree, env=None):
         # start_new_session gives the model its own process group on POSIX, so kill_tree reaches its children
         process = subprocess.Popen(argv, cwd=worktree, stdout=subprocess.PIPE, stderr=stderr_file, text=True,
                                    encoding="utf-8", errors="replace", env=env, start_new_session=True)
+        job = open_job(process)
         timed_out = threading.Event()
+        output = {}
+
+        def read():
+            try:
+                output["stdout"], output["data"] = read_output(process.stdout)
+            except Exception as e:  # re-raised on the main thread after cleanup
+                output["error"] = e
 
         def kill_on_timeout():
             # A run that already ended is a result, not a timeout
             if process.poll() is None:
                 timed_out.set()
-                kill_tree(process)
+                kill_tree(process, job)
 
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
         watchdog = threading.Timer(cfg["pipeline"]["timeoutSeconds"], kill_on_timeout)
         watchdog.start()
         try:
-            stdout, data = read_output(process.stdout)
             returncode = process.wait()
         finally:
             watchdog.cancel()
-            # Reading or printing progress can fail; never leave the model running in the worktree
-            kill_tree(process)
+            # Leftover processes would keep editing the worktree and hold the output pipe open
+            kill_tree(process, job)
+            close_job(job)
+            reader.join()
+        if "error" in output:
+            raise output["error"]
         if timed_out.is_set():
             return {"timeout": True}
+        stdout, data = output["stdout"], output["data"]
         stderr_file.seek(0)
         stderr = stderr_file.read().strip()
     usage = data.get("usage") or {}

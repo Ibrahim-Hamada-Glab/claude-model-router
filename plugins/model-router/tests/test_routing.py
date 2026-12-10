@@ -121,11 +121,25 @@ class KillTreeTests(unittest.TestCase):
         time.sleep(1)
         self.assertFalse(pid_alive(grandchild_pid))
 
-    def test_finished_process_is_left_alone(self):
+    def test_finished_process_keeps_its_exit_code(self):
         process = subprocess.Popen([sys.executable, "-c", "pass"])
         process.wait()
         pipeline.kill_tree(process)
         self.assertEqual(0, process.returncode)
+
+
+class RunImplementerTests(unittest.TestCase):
+    def test_leftover_process_holding_the_pipe_is_stopped_without_waiting_for_the_timeout(self):
+        grandchild = "import time; time.sleep(60)"
+        child = ("import subprocess, sys; "
+                 f"p = subprocess.Popen([sys.executable, '-c', {grandchild!r}]); print(p.pid, flush=True)")
+        started = time.monotonic()
+        run = pipeline.run_implementer({"pipeline": {"timeoutSeconds": 45}}, [sys.executable, "-c", child], ".")
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertFalse(run["timeout"])
+        self.assertEqual(0, run["returncode"])
+        time.sleep(1)
+        self.assertFalse(pid_alive(int(run["response"].split()[0])))
 
 
 def pid_alive(pid):
