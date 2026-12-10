@@ -27,6 +27,7 @@ CONFIG = DATA / "routing.json"
 SCORES = DATA / "scores.jsonl"
 DASHBOARD = DATA / "dashboard.html"
 DEFAULT_CONFIG = Path(__file__).resolve().parent.parent / "routing.json"
+PLUGIN_JSON = Path(__file__).resolve().parents[1] / ".claude-plugin" / "plugin.json"
 ROUTING_HEADER = "## Routing"
 BUILD_RE = re.compile(r"`((?:dotnet (?:build|publish)|npx tsc|npx ng build|ng build|npm run build|"
                       r"mvn [\w -]*package|gradle\w* build|cargo build|go build)[^`]*)`")
@@ -543,8 +544,16 @@ def doctor(cfg, repo=None, base=None, task=None, live=True):
     return errors, warnings
 
 
+def plugin_version():
+    try:
+        return json.loads(PLUGIN_JSON.read_text(encoding="utf-8")).get("version", "unknown")
+    except (OSError, json.JSONDecodeError):
+        return "unknown"
+
+
 def cmd_doctor(args, cfg):
     errors, warnings = doctor(cfg, args.repo, args.base, args.task, not args.no_live)
+    print(f"model-router {plugin_version()}")
     for message in errors:
         print(f"ERROR   {message}")
     for message in warnings:
