@@ -291,6 +291,8 @@ def run_review(plan, base, round_number):
 
 
 def main():
+    # Model-written review text (arrows, quotes) must not crash a cp1252 Windows console
+    sys.stdout.reconfigure(errors="replace")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("plan")
     parser.add_argument("--base", required=True, help="branch/commit the work started from (the plan's Base)")

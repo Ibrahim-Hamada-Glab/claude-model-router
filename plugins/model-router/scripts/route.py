@@ -565,6 +565,8 @@ def cmd_record(args, cfg):
 
 
 def main():
+    # Model-written review text (arrows, quotes) must not crash a cp1252 Windows console
+    sys.stdout.reconfigure(errors="replace")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
     route = sub.add_parser("route")
