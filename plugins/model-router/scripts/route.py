@@ -425,6 +425,8 @@ table{{border-collapse:collapse;min-width:560px}}th,td{{padding:4px 10px;border-
 
 # The Claude desktop app routes its child processes through its own endpoint; a headless claude must not inherit it
 APP_ENV_OVERRIDES = ("ANTHROPIC_BASE_URL",)
+# Set only in processes the Claude desktop app starts; a user's own terminal does not have it
+DESKTOP_APP_MARKER = "CLAUDE_CODE_DESKTOP_APP_VERSION"
 # Long-lived token from `claude setup-token`, saved as a user environment variable
 TOKEN_VAR = "CLAUDE_CODE_OAUTH_TOKEN"
 
@@ -444,10 +446,9 @@ def user_env_var(name):
 def claude_env(**extra):
     """Environment for a headless claude run: no app-injected override, plus the saved token when not inherited."""
     env = dict(os.environ)
-    for key in APP_ENV_OVERRIDES:
-        # Keep a value the user set themselves; drop only one the parent app injected
-        if key in env and env[key] != user_env_var(key):
-            del env[key]
+    if DESKTOP_APP_MARKER in env:
+        for key in APP_ENV_OVERRIDES:
+            env.pop(key, None)
     if not env.get(TOKEN_VAR):
         token = user_env_var(TOKEN_VAR)
         if token:
