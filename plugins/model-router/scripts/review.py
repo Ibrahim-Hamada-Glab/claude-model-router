@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from route import load_config, plan_info, pool_ok, quota_remaining, record_score, section  # noqa: E402
+from route import claude_env, load_config, plan_info, pool_ok, quota_remaining, record_score, section  # noqa: E402
 
 TIMEOUT_SECONDS = 900
 BUILD_TIMEOUT_SECONDS = 1200
@@ -136,7 +136,7 @@ def diff_size(base, repo):
 def run_claude(prompt, repo, model):
     args = ["-p", "--model", model, "--allowedTools", READ_ONLY_TOOLS, "--disallowedTools", WRITE_TOOLS,
             "--add-dir", str(repo.parent)]
-    env = dict(os.environ, CLAUDE_CODE_REVIEW_ACTIVE="1")
+    env = claude_env(CLAUDE_CODE_REVIEW_ACTIVE="1")
     result = subprocess.run([executable("claude"), *args], input=prompt, capture_output=True, text=True,
                             encoding="utf-8", timeout=TIMEOUT_SECONDS, env=env, cwd=repo)
     output = result.stdout.strip()

@@ -19,9 +19,12 @@ Scripts: `R="${CLAUDE_PLUGIN_ROOT}/scripts"`. Config: `~/.claude/plugins/data/mo
      Several plans can run in parallel (one worktree each). When done, relay the verdict in <=10 lines and say where the branch is.
      Merging stays with the user (follow your worktree rules, if any).
    - **Manual ("route <task>")**: `python "$R/route.py" route "<plan>"`, then tell the user the routed model and the interactive command. Do not run it.
-3. Routing logic (for explaining results): risk high bumps one size; a model whose decayed score (60-day half-life) is below 0.6
-   on the most specific match with >=3 samples (size+work+tag, then size+work, then size) is skipped up one size;
-   quota below 25% in `agy usage` falls back to Claude Code; every 5th task of a size tries a `candidates` model with <3 samples.
+3. Routing logic (for explaining results): risk high bumps one size. A size's models are its `routes` plus `candidates`
+   with enough quota (25% in `agy usage`; Claude has no pool). Every 5th task of a size goes to one of them with <3 scores,
+   so no model stays unknown. Otherwise the highest decayed score (60-day half-life, most specific match with >=3 samples:
+   size+work+tag, then size+work, then size) wins; with no scores yet, the first in config order. If the winner scores
+   below 0.6 the task moves up one size. `--target <cli>:<model>` (route.py route / pipeline.py) skips all of this:
+   the run is scored with route kind `forced`, shown in stats, but never used to pick or skip a model; pipeline uses no fallback.
 4. Review ("review <task>", or after a manual run; `review-plan` delegates here):
    a. `review.py` runs the plan's `- Build:` command first (or the first backticked build command in the plan). A failed build
       is a fix round (BUILD_FAIL, no review tokens spent): fix it, then review again with the next round.
@@ -41,7 +44,8 @@ Scripts: `R="${CLAUDE_PLUGIN_ROOT}/scripts"`. Config: `~/.claude/plugins/data/mo
 7. Manual score only when the review script could not run:
    `python "$R/route.py" record "<plan>" --result pass|fail --rounds N --bugs N [--files N --lines N]`.
    Score = 1 - 0.25 per fix round - 0.1 per confirmed bug (fail = 0).
-8. Trying another model: add it to `candidates.<size>` in the data-folder routing.json, e.g.
+8. Trying another model: add it to `candidates.<size>` (or `routes.<size>`) in the data-folder routing.json; it is explored
+   until it has 3 scores, then competes on score, e.g.
    `{"cli": "agy", "model": "gemini-4-neon-high", "pool": "Gemini Models"}`.
 
 ## Effort rubric

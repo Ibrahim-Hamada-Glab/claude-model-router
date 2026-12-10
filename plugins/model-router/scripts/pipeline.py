@@ -21,7 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from review import git, run_review  # noqa: E402
-from route import LEARNINGS_HEADER, doctor, load_config, plan_info, record_score, route_plan, set_routing_fields  # noqa: E402
+from route import LEARNINGS_HEADER, claude_env, doctor, load_config, parse_target, plan_info, record_score, route_plan, set_routing_fields  # noqa: E402
 
 PLANS_EXCLUDE = ".plans/"
 LEARN = Path.home() / ".claude" / "hooks" / "learn.py"
@@ -125,7 +125,7 @@ def run_implementer(cfg, argv, worktree):
     """Run the model, printing its tool steps as they finish; returns returncode, output, timing and parsed result."""
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as stderr_file:
         process = subprocess.Popen(argv, cwd=worktree, stdout=subprocess.PIPE, stderr=stderr_file, text=True,
-                                   encoding="utf-8", errors="replace")
+                                   encoding="utf-8", errors="replace", env=claude_env())
         timed_out = threading.Event()
 
         def kill_on_timeout():
@@ -196,6 +196,7 @@ def main():
     parser.add_argument("plan")
     parser.add_argument("--base", required=True, help="branch/commit the work starts from (the plan's Base)")
     parser.add_argument("--dry-run", action="store_true", help="stop before starting the model")
+    parser.add_argument("--target", help="force <cli>:<model>, e.g. claude:claude-opus-5-5 (scored as forced, no fallback)")
     args = parser.parse_args()
 
     cfg = load_config()
@@ -213,7 +214,8 @@ def main():
     if errors:
         sys.exit("doctor failed, nothing started:\n" + "\n".join(f"  - {e}" for e in errors))
 
-    routed = route_plan(plan, cfg)
+    forced = parse_target(args.target, cfg) if args.target else None
+    routed = route_plan(plan, cfg, forced=forced)
     print(f"routed {routed['size']}: {routed['target']['cli']} / {routed['target']['model']} "
           f"({'; '.join(routed['reasons'])})")
 
@@ -229,7 +231,8 @@ def main():
     print(f"worktree: {worktree} (branch {branch})")
 
     fallback = cfg["routes"][routed["size"]][-1]
-    attempts = [routed["target"]] + ([fallback] if fallback != routed["target"] else [])
+    # A forced model is what the user asked for: never swap it for the fallback
+    attempts = [routed["target"]] + ([fallback] if fallback != routed["target"] and not forced else [])
     if args.dry_run:
         argv = implementer_argv(cfg, attempts[0], prompt)
         print("implementer: " + (" ".join(argv) if argv else f"{attempts[0]['cli']} not installed"))

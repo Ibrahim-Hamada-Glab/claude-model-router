@@ -99,11 +99,15 @@ python plugins/model-router/scripts/route.py doctor --repo . --base main --task 
 ## Routing rules
 
 1. **Size**: the plan's Effort size (S, M, L, XL). `Risk: high` bumps it one size.
-2. **Scores**: if the chosen model's decayed average score (60-day half-life) is below 0.6 on the most specific
-   match with at least 3 samples (size + work + tag, then size + work, then size), the task moves up one size.
-3. **Quota**: each size has an ordered target list. The first target whose `agy usage` pool has at least 25% left
-   wins; the last target (Claude Code) is the fallback.
-4. **Exploration**: every 5th task of a size goes to a `candidates` model that has fewer than 3 scores.
+2. **Quota**: a size's models are its `routes` plus `candidates` whose `agy usage` pool has at least 25% left
+   (Claude Code has no pool). With none left, the last route is the fallback.
+3. **Exploration**: every 5th task of a size goes to one of those models with fewer than 3 scores, so no model
+   stays unknown.
+4. **Best score**: otherwise the model with the highest decayed average score (60-day half-life) wins, on the most
+   specific match with at least 3 samples (size + work + tag, then size + work, then size). With no scores yet, the
+   first in config order wins. If the winner scores below 0.6, the task moves up one size.
+5. **Forced**: `--target <cli>:<model>` on `route.py route` or `pipeline.py` skips the rules above. The run is scored
+   with route kind `forced`: it shows in stats but never picks or skips a model, and the pipeline does not fall back.
 
 Default routes:
 
@@ -133,8 +137,8 @@ Default routes:
 
 | Key | Meaning |
 |---|---|
-| `routes.<size>` | Ordered targets `{cli, model, pool?}`; first with enough quota wins |
-| `candidates.<size>` | Models to explore |
+| `routes.<size>` | Targets `{cli, model, pool?}`; best score wins, config order breaks ties and unscored starts |
+| `candidates.<size>` | Extra models to explore and then compete on score |
 | `headless` / `clis` | Command templates for pipeline runs / interactive runs |
 | `reviewers` | First-pass reviewer models (`claude`, `agy`) |
 | `quota.minRemainingPct` | Quota threshold for agy pools (default 25) |

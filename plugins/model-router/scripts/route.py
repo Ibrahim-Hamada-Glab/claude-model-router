@@ -186,28 +186,58 @@ def model_score(records, size, model, work, tags, cfg):
 
 # ---------- routing ----------
 
-def pick_target(cfg, size, pools):
-    for target in cfg["routes"][size]:
-        if pool_ok(target, pools, cfg):
-            pool = target.get("pool")
-            return target, (f"{pool} {pools[pool]:.0f}% left" if pool else "fallback")
-    return cfg["routes"][size][-1], "fallback"
+FORCED_KIND = "forced"
 
 
-def pick_candidate(cfg, size, pools, records):
-    """Every exploreEvery-th task of a size goes to a candidate that still has too few scores."""
-    candidates = cfg.get("candidates", {}).get(size, [])
+def routing_records(records):
+    """Scores that steer routing; forced runs are kept for stats but never pick or skip a model."""
+    return [r for r in records if FORCED_KIND not in (r.get("route_kind") or "").split("+")]
+
+
+def available_targets(cfg, size, pools):
+    """Routes then candidates of a size, without duplicates, that have enough quota, in config order."""
+    seen, targets = set(), []
+    for target in cfg["routes"][size] + cfg.get("candidates", {}).get(size, []):
+        key = (target["cli"], target["model"])
+        if key not in seen and pool_ok(target, pools, cfg):
+            seen.add(key)
+            targets.append(target)
+    return targets
+
+
+def pick_unscored(cfg, size, targets, records):
+    """Every exploreEvery-th task of a size goes to an available model with fewer than minSamples scores."""
     routed = sum(1 for r in records if r["size"] == size)
-    if not candidates or (routed + 1) % cfg["scoring"]["exploreEvery"]:
+    if (routed + 1) % cfg["scoring"]["exploreEvery"]:
         return None
-    for candidate in candidates:
-        n = sum(1 for r in records if r["size"] == size and r["model"] == candidate["model"])
-        if n < cfg["scoring"]["minSamples"] and pool_ok(candidate, pools, cfg):
-            return candidate
-    return None
+    return next((t for t in targets
+                 if sum(1 for r in records if r["size"] == size and r["model"] == t["model"])
+                 < cfg["scoring"]["minSamples"]), None)
 
 
-def route_plan(plan, cfg, escalate=False):
+def pick_best(targets, records, size, info, cfg):
+    """Highest decayed score among available models; with no scores yet, the first in config order."""
+    scored = []
+    for target in targets:
+        avg, n, label = model_score(records, size, target["model"], info["work"], info["tags"], cfg)
+        if avg is not None:
+            scored.append((avg, n, label, target))
+    if not scored:
+        return targets[0], None, 0, None
+    avg, n, label, target = max(scored, key=lambda s: s[0])
+    return target, avg, n, label
+
+
+def parse_target(text, cfg):
+    """'cli:model' from --target, checked against the configured CLIs."""
+    cli, _, model = text.partition(":")
+    if cli not in cfg["headless"] or not model:
+        sys.exit(f"--target must be <cli>:<model> with cli one of {', '.join(cfg['headless'])}, got '{text}'")
+    return {"cli": cli, "model": model}
+
+
+def route_plan(plan, cfg, escalate=False, forced=None):
+    """Pick size and target; forced ({cli, model} from --target) skips selection and is scored as forced."""
     plan = Path(plan)
     info = plan_info(plan.read_text(encoding="utf-8-sig"))
     sizes = cfg["sizes"]
@@ -220,28 +250,12 @@ def route_plan(plan, cfg, escalate=False):
         reasons.append("escalated")
 
     kinds = ["escalated"] if escalate and "escalated" in reasons else []
-    pools = quota_remaining(cfg)
-    records = load_scores()
-    while True:
-        level = min(level, len(sizes) - 1)
-        size = sizes[level]
-        candidate = pick_candidate(cfg, size, pools, records)
-        if candidate:
-            target, why = candidate, "exploring candidate"
-            kinds.append("exploring")
-            break
-        target, why = pick_target(cfg, size, pools)
-        avg, n, label = model_score(records, size, target["model"], info["work"], info["tags"], cfg)
-        if avg is not None and avg < cfg["scoring"]["escalateBelow"] and level < len(sizes) - 1:
-            reasons.append(f"{target['model']} scores {avg:.2f} ({label}, n={n}) on {size}, up one size")
-            level += 1
-            if "escalated" not in kinds:
-                kinds.append("escalated")
-            continue
-        break
-    reasons.append(why)
-    if why == "fallback":
-        kinds.append("fallback")
+    if forced:
+        size, target = sizes[min(level, len(sizes) - 1)], forced
+        reasons.append("forced by --target")
+        kinds = [FORCED_KIND]
+    else:
+        size, target = select_target(cfg, info, level, reasons, kinds)
 
     prompt = cfg["prompt"].format(plan=plan.as_posix())
     command = cfg["clis"][target["cli"]].format(model=target["model"], prompt=prompt)
@@ -251,6 +265,38 @@ def route_plan(plan, cfg, escalate=False):
                               "Routed at": datetime.now().isoformat(timespec="seconds"),
                               "Duration": "-", "Tokens": "-"})
     return {"size": size, "target": target, "reasons": reasons, "command": command}
+
+
+def select_target(cfg, info, level, reasons, kinds):
+    """Size and target by exploration, best score, escalation and quota; appends to reasons and kinds."""
+    sizes = cfg["sizes"]
+    pools = quota_remaining(cfg)
+    records = routing_records(load_scores())
+    while True:
+        level = min(level, len(sizes) - 1)
+        size = sizes[level]
+        targets = available_targets(cfg, size, pools)
+        if not targets:
+            reasons.append("no target with enough quota, last route as fallback")
+            kinds.append("fallback")
+            return size, cfg["routes"][size][-1]
+        explore = pick_unscored(cfg, size, targets, records)
+        if explore:
+            reasons.append(f"exploring {explore['model']} (fewer than {cfg['scoring']['minSamples']} scores)")
+            kinds.append("exploring")
+            return size, explore
+        target, avg, n, label = pick_best(targets, records, size, info, cfg)
+        if avg is not None and avg < cfg["scoring"]["escalateBelow"] and level < len(sizes) - 1:
+            reasons.append(f"{target['model']} scores {avg:.2f} ({label}, n={n}) on {size}, up one size")
+            level += 1
+            if "escalated" not in kinds:
+                kinds.append("escalated")
+            continue
+        reasons.append(f"best score {avg:.2f} ({label}, n={n})" if avg is not None else "no scores yet, first in config order")
+        pool = target.get("pool")
+        if pool:
+            reasons.append(f"{pool} {pools[pool]:.0f}% left")
+        return size, target
 
 
 def record_score(plan, result, rounds, bugs, cfg, files=None, lines=None, review=None):
@@ -377,13 +423,42 @@ table{{border-collapse:collapse;min-width:560px}}th,td{{padding:4px 10px;border-
     print(DASHBOARD)
 
 
+# The Claude desktop app routes its child processes through its own endpoint; a headless claude must not inherit it
+APP_ENV_OVERRIDES = ("ANTHROPIC_BASE_URL",)
+# Long-lived token from `claude setup-token`, saved as a user environment variable
+TOKEN_VAR = "CLAUDE_CODE_OAUTH_TOKEN"
+
+
+def user_env_var(name):
+    """A user-level environment variable on Windows (set after this process started), else None."""
+    if sys.platform != "win32":
+        return None
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+            return winreg.QueryValueEx(key, name)[0]
+    except OSError:
+        return None
+
+
+def claude_env(**extra):
+    """Environment for a headless claude run: no desktop-app override, plus the saved token when not inherited."""
+    env = {key: value for key, value in os.environ.items() if key not in APP_ENV_OVERRIDES}
+    if not env.get(TOKEN_VAR):
+        token = user_env_var(TOKEN_VAR)
+        if token:
+            env[TOKEN_VAR] = token
+    env.update(extra)
+    return env
+
+
 def check_claude(live):
     """Errors for the claude CLI used by reviews and the Claude fallback."""
     claude = shutil.which(os.environ.get("CLAUDE_BIN", "claude"))
     if not claude:
         return ["claude CLI not found on PATH (or CLAUDE_BIN)"]
     try:
-        status = subprocess.run([claude, "auth", "status"], capture_output=True, text=True, timeout=60)
+        status = subprocess.run([claude, "auth", "status"], capture_output=True, text=True, timeout=60, env=claude_env())
         logged_in = json.loads(status.stdout).get("loggedIn")
     except (OSError, subprocess.TimeoutExpired) as e:
         return [f"claude auth status failed: {e}"]
@@ -392,7 +467,7 @@ def check_claude(live):
     if not logged_in:
         return ["claude is not signed in (run: claude auth login)"]
     if live:
-        env = dict(os.environ, CLAUDE_CODE_REVIEW_ACTIVE="1")
+        env = claude_env(CLAUDE_CODE_REVIEW_ACTIVE="1")
         try:
             result = subprocess.run([claude, "-p", "--model", "haiku", LIVE_CHECK_PROMPT], capture_output=True,
                                     text=True, encoding="utf-8", timeout=180, env=env)
@@ -460,7 +535,8 @@ def cmd_doctor(args, cfg):
 
 
 def cmd_route(args, cfg):
-    routed = route_plan(args.plan, cfg, args.escalate)
+    forced = parse_target(args.target, cfg) if args.target else None
+    routed = route_plan(args.plan, cfg, args.escalate, forced)
     print(f"{routed['size']}: {routed['target']['cli']} / {routed['target']['model']} ({'; '.join(routed['reasons'])})")
     print(routed["command"])
 
@@ -475,6 +551,7 @@ def main():
     route = sub.add_parser("route")
     route.add_argument("plan")
     route.add_argument("--escalate", action="store_true")
+    route.add_argument("--target", help="force <cli>:<model>, e.g. claude:claude-opus-5-5 (scored as forced)")
     record = sub.add_parser("record")
     record.add_argument("plan")
     record.add_argument("--result", choices=["pass", "fail"], required=True)
