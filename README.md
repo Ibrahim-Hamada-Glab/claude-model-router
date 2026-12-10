@@ -23,7 +23,7 @@ improves over time. A dashboard app shows where your quota goes and which model 
  you: "approved"           ->  pipeline starts in the background
                                0. doctor    claude signed in and usable, base ref, free worktree (agy issues only warn)
                                1. route     pick model by size + risk, past scores, quota left
-                               2. worktree  ../<repo>-<task> on branch ai/<task>, plan + confirmed learnings copied in
+                               2. worktree  ../<repo>-<task> on branch ai/<task>, plan + confirmed learnings + matching memory decisions copied in
                                3. implement routed model runs headless (agy or claude) and commits;
                                             sign-in/quota/permission failures are not scored: retry on the fallback
                                4. review    build gate -> scope check -> reviewer from the OTHER model family -> verifier

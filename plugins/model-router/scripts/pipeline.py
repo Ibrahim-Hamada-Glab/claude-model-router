@@ -3,7 +3,7 @@
 Usage: pipeline.py <plan.md> --base <ref> [--dry-run]
 
 Runs pre-flight checks (route.py doctor), creates ../<repo>-<task> on branch <branchPrefix><task> from <base>,
-copies the plan (plus confirmed past learnings) into its .plans/, and runs the routed model headless there
+copies the plan (plus confirmed past learnings and matching memory decisions) into its .plans/, and runs the routed model headless there
 (it must commit its work). Setup failures (sign-in, quota, permission denials, missing CLI) are not scored:
 the run is reset and retried once on the size's fallback target. Then review.py round 0 builds and reviews.
 --dry-run stops after creating the worktree and printing the implementer command.
@@ -12,6 +12,7 @@ Merging the branch back is left to the user.
 import argparse
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -26,6 +27,13 @@ from route import LEARNINGS_HEADER, claude_env, doctor, load_config, parse_targe
 
 PLANS_EXCLUDE = ".plans/"
 LEARN = Path.home() / ".claude" / "hooks" / "learn.py"
+CLAUDE_PROJECTS = Path.home() / ".claude" / "projects"
+MEMORY_HEADER = "## Decisions from memory (auto-matched)"
+# Only decisions and user guidance; user profile and reference memories are not instructions for an implementer
+MEMORY_TYPES = {"project", "feedback"}
+MEMORY_MAX_CHARS = 1500
+MEMORY_BODY_CHARS = 400
+MIN_WORD_LEN = 3
 WORK_TO_TYPE = {"bugfix": "bugfix", "refactor": "refactor", "feature": "feature", "boilerplate": "feature"}
 FIELD_LIMIT = 200
 AUTH_MARKERS = ("oauth", "not logged in", "login required", "please log in", "please sign in", "unauthenticated",
@@ -57,6 +65,61 @@ def add_recalled_learnings(repo, plan, tags):
         with plan.open("a", encoding="utf-8", newline="") as f:
             f.write(f"\n\n{LEARNINGS_HEADER}\nGuidance from earlier tasks (prefer [confirmed] records, "
                     f"avoid listed failures):\n\n{recalled}\n")
+
+
+def words(text):
+    return {w for w in re.split(r"[^a-z0-9]+", text.lower()) if len(w) >= MIN_WORD_LEN}
+
+
+def memory_dirs(repo):
+    """Claude's memory folders for the repo and every parent folder Claude was opened in (shared decisions
+    usually live in the parent, e.g. D:/Softec Projects)."""
+    candidates = (CLAUDE_PROJECTS / re.sub(r"[^A-Za-z0-9]", "-", str(folder)) / "memory" for folder in [repo, *repo.parents])
+    return [candidate for candidate in candidates if candidate.is_dir()]
+
+
+def read_memory(path):
+    """name, description, type and body of a memory file; None when it has no frontmatter."""
+    parts = path.read_text(encoding="utf-8-sig").split("---", 2)
+    if len(parts) < 3:
+        return None
+    fields = dict(re.findall(r"^\s*(name|description|type):\s*(.+?)\s*$", parts[1], re.M))
+    if "name" not in fields:
+        return None
+    return {"name": fields["name"].strip("\"'"), "description": fields.get("description", "").strip("\"'"),
+            "type": fields.get("type", ""), "body": parts[2].strip()}
+
+
+def matching_memories(folders, keywords, plan_text):
+    """Decision memories sharing a keyword with the task, best match first, skipping ones the plan already cites."""
+    scored = []
+    for path in sorted(p for folder in folders for p in folder.glob("*.md")):
+        memory = read_memory(path)
+        if not memory or memory["type"] not in MEMORY_TYPES or memory["name"] in plan_text:
+            continue
+        hits = len(keywords & words(f"{memory['name']} {memory['description']}"))
+        if hits:
+            scored.append((-hits, memory["name"], memory))
+    return [memory for _, _, memory in sorted(scored, key=lambda item: item[:2])]
+
+
+def add_memory_decisions(repo, plan, tags):
+    """Backup for the plan's own Decisions section: append matching memory decisions, capped in size."""
+    folders = memory_dirs(repo)
+    if not folders:
+        return
+    plan_text = plan.read_text(encoding="utf-8-sig")
+    lines, used = [], 0
+    for memory in matching_memories(folders, words(" ".join([repo.name, *tags])), plan_text):
+        entry = f"- `{memory['name']}`: {memory['description']}\n  {memory['body'][:MEMORY_BODY_CHARS]}\n"
+        if used + len(entry) > MEMORY_MAX_CHARS:
+            break
+        lines.append(entry)
+        used += len(entry)
+    if lines:
+        with plan.open("a", encoding="utf-8", newline="") as f:
+            f.write(f"\n\n{MEMORY_HEADER}\nDecisions already taken with the user that may apply; follow them "
+                    f"unless the plan says otherwise:\n\n{''.join(lines)}")
 
 
 def record_learning(repo, info, outcome, worked, failed, approach):
@@ -317,6 +380,7 @@ def main():
     shutil.copyfile(plan, worktree_plan)
     info = plan_info(worktree_plan.read_text(encoding="utf-8-sig"))
     add_recalled_learnings(repo, worktree_plan, info["tags"])
+    add_memory_decisions(repo, worktree_plan, info["tags"])
     approach = f"route {routed['size']} ({'; '.join(routed['reasons'])})"
     prompt = cfg["pipeline"]["prompt"].format(plan=f".plans/{plan.name}")
     print(f"worktree: {worktree} (branch {branch})")

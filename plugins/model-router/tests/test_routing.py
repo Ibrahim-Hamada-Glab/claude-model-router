@@ -2,6 +2,7 @@
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -126,6 +127,46 @@ class KillTreeTests(unittest.TestCase):
         process.wait()
         pipeline.kill_tree(process)
         self.assertEqual(0, process.returncode)
+
+
+class MemoryDecisionTests(unittest.TestCase):
+    def write(self, folder, name, kind, description):
+        (folder / f"{name}.md").write_text(
+            f"---\nname: {name}\ndescription: \"{description}\"\nmetadata:\n  type: {kind}\n---\n\nBody of {name}.\n",
+            encoding="utf-8")
+
+    def test_matches_decisions_by_tag_skips_cited_and_non_decision_types(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            self.write(folder, "couchbase-batching", "project", "Couchbase reads are batched per vehicle")
+            self.write(folder, "cited-couchbase", "feedback", "Couchbase rule already in the plan")
+            self.write(folder, "user-role", "user", "Couchbase expert")
+            self.write(folder, "unrelated", "project", "Angular styling choice")
+            found = pipeline.matching_memories([folder], pipeline.words("couchbase reports"), "uses `cited-couchbase`")
+            self.assertEqual(["couchbase-batching"], [m["name"] for m in found])
+
+    def test_appends_capped_section_to_plan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder, plan = Path(tmp) / "memory", Path(tmp) / "plan.md"
+            folder.mkdir()
+            plan.write_text("# Plan\n", encoding="utf-8")
+            for i in range(10):
+                self.write(folder, f"couchbase-{i}", "project", "Couchbase decision " + "x" * 200)
+            with mock.patch.object(pipeline, "memory_dirs", return_value=[folder]):
+                pipeline.add_memory_decisions(Path(tmp) / "repo", plan, ["couchbase"])
+            text = plan.read_text(encoding="utf-8")
+            self.assertIn(pipeline.MEMORY_HEADER, text)
+            self.assertLessEqual(len(text.split(pipeline.MEMORY_HEADER, 1)[1]), pipeline.MEMORY_MAX_CHARS + 200)
+
+    def test_no_section_when_nothing_matches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder, plan = Path(tmp) / "memory", Path(tmp) / "plan.md"
+            folder.mkdir()
+            plan.write_text("# Plan\n", encoding="utf-8")
+            self.write(folder, "unrelated", "project", "Angular styling choice")
+            with mock.patch.object(pipeline, "memory_dirs", return_value=[folder]):
+                pipeline.add_memory_decisions(Path(tmp) / "repo", plan, ["couchbase"])
+            self.assertEqual("# Plan\n", plan.read_text(encoding="utf-8"))
 
 
 class RunImplementerTests(unittest.TestCase):
