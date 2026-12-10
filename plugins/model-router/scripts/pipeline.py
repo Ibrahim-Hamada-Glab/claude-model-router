@@ -139,6 +139,10 @@ def run_implementer(cfg, argv, worktree):
             returncode = process.wait()
         finally:
             watchdog.cancel()
+            # Reading or printing progress can fail; never leave the model running in the worktree
+            if process.poll() is None:
+                process.kill()
+                process.wait()
         if timed_out.is_set():
             return {"timeout": True}
         stderr_file.seek(0)
@@ -192,6 +196,8 @@ def last_line(run):
 
 
 def main():
+    # Progress lines carry paths and commands from the model; a piped Windows console must not fail on them
+    sys.stdout.reconfigure(errors="replace")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("plan")
     parser.add_argument("--base", required=True, help="branch/commit the work starts from (the plan's Base)")

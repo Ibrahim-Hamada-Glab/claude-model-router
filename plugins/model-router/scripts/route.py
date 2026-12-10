@@ -442,8 +442,12 @@ def user_env_var(name):
 
 
 def claude_env(**extra):
-    """Environment for a headless claude run: no desktop-app override, plus the saved token when not inherited."""
-    env = {key: value for key, value in os.environ.items() if key not in APP_ENV_OVERRIDES}
+    """Environment for a headless claude run: no app-injected override, plus the saved token when not inherited."""
+    env = dict(os.environ)
+    for key in APP_ENV_OVERRIDES:
+        # Keep a value the user set themselves; drop only one the parent app injected
+        if key in env and env[key] != user_env_var(key):
+            del env[key]
     if not env.get(TOKEN_VAR):
         token = user_env_var(TOKEN_VAR)
         if token:
