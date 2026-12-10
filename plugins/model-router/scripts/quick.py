@@ -101,8 +101,9 @@ def plan_text(task, slug, base, size, risk, work, tags, build, done):
         f"- Risk: {risk}",
         "- Files: 1-2",
         f"- Work: {work}",
-        f"- Tags: {', '.join(tags) if tags else 'none'}",
     ]
+    if tags:
+        effort.append(f"- Tags: {', '.join(tags)}")
     if build is not None:
         effort.append(f"- Build: {build}")
     effort.append("- Reason: quick task, size from --size or default S")

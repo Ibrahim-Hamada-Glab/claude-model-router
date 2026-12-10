@@ -329,7 +329,8 @@ class QuickTests(unittest.TestCase):
             done=[],
         )
         self.assertIsNone(route.plan_info(no_build)["build"])
-        self.assertIn("- Tags: none", no_build)
+        self.assertNotIn("- Tags:", no_build)
+        self.assertEqual(route.plan_info(no_build)["tags"], [])
         self.assertIn("1. Update README\n", no_build)
 
     def test_unique_slug_increments_when_plan_exists(self):
