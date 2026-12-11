@@ -13,10 +13,18 @@ from route import DATA  # noqa: E402
 
 REPOS = DATA / "repos.json"
 KINDS = ("build", "test")
-# Parallel pipeline runs update repos.json; a lock file serializes read-modify-write
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
+
+# Parallel pipeline runs update repos.json; an OS lock on repos.json.lock serializes read-modify-write.
+# The OS drops it when its process dies, so a crashed run never leaves a lock behind.
 LOCK_WAIT_SECONDS = 10
-LOCK_STALE_SECONDS = 60
 LOCK_POLL_SECONDS = 0.1
+# Windows refuses to replace or open a file another process is reading or replacing at that moment
+SHARING_RETRIES = 20
+SHARING_RETRY_SECONDS = 0.05
 
 
 class Unreadable(Exception):
@@ -60,13 +68,24 @@ def detect(repo_path):
     return {"build": detect_build(repo), "test": detect_test(repo)}
 
 
+def with_sharing_retries(action):
+    """Run action, retrying a Windows sharing violation (PermissionError) for about a second."""
+    for attempt in range(SHARING_RETRIES):
+        try:
+            return action()
+        except PermissionError:
+            if attempt == SHARING_RETRIES - 1:
+                raise
+            time.sleep(SHARING_RETRY_SECONDS)
+
+
 def read(strict=False):
     """The saved commands; {} when there is no file. An unreadable file is {} (with a warning), or raises
     Unreadable when strict, so a caller about to save never replaces it."""
     if not REPOS.is_file():
         return {}
     try:
-        data = json.loads(REPOS.read_text(encoding="utf-8-sig"))
+        data = json.loads(with_sharing_retries(lambda: REPOS.read_text(encoding="utf-8-sig")))
         if not isinstance(data, dict):
             raise ValueError("not a JSON object")
     except (OSError, ValueError) as error:
@@ -89,7 +108,7 @@ def save(data):
         try:
             with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
                 f.write(json.dumps(data, indent=2))
-            os.replace(tmp, REPOS)
+            with_sharing_retries(lambda: os.replace(tmp, REPOS))
         except BaseException:
             os.unlink(tmp)
             raise
@@ -97,41 +116,56 @@ def save(data):
         print(f"warning: cannot write {REPOS}: {error}", file=sys.stderr)
 
 
+def try_lock(fd):
+    """Take the OS lock on the open lock file without waiting; False when another process holds it."""
+    try:
+        if sys.platform == "win32":
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def unlock(fd):
+    try:
+        if sys.platform == "win32":
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError as error:
+        print(f"warning: cannot unlock {REPOS}: {error}", file=sys.stderr)
+
+
 @contextmanager
 def locked():
-    """Hold repos.json.lock for a read-modify-write; a lock older than LOCK_STALE_SECONDS is a crashed run's.
+    """Hold the OS lock on repos.json.lock for a read-modify-write. The lock file itself stays on disk.
     Yields False (and the caller skips its update) when the lock cannot be taken in time."""
     lock = REPOS.with_name(REPOS.name + ".lock")
-    deadline = time.monotonic() + LOCK_WAIT_SECONDS
-    while True:
-        try:
-            lock.parent.mkdir(parents=True, exist_ok=True)
-            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-            break
-        except FileExistsError:
-            try:
-                if time.time() - lock.stat().st_mtime > LOCK_STALE_SECONDS:
-                    lock.unlink()
-                    continue
-            except OSError:
-                continue  # removed by its owner meanwhile
+    try:
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock, os.O_CREAT | os.O_RDWR)
+    except OSError as error:
+        print(f"warning: cannot open {lock}: {error}; command not remembered", file=sys.stderr)
+        yield False
+        return
+    try:
+        deadline = time.monotonic() + LOCK_WAIT_SECONDS
+        while not try_lock(fd):
             if time.monotonic() > deadline:
                 print(f"warning: {lock} is held by another run; command not remembered", file=sys.stderr)
                 yield False
                 return
             time.sleep(LOCK_POLL_SECONDS)
-        except OSError as error:
-            print(f"warning: cannot lock {REPOS}: {error}", file=sys.stderr)
-            yield False
-            return
-    try:
-        yield True
-    finally:
         try:
-            lock.unlink()
-        except OSError:
-            pass
-
+            yield True
+        finally:
+            unlock(fd)
+    finally:
+        os.close(fd)
 
 def update(repo_name, change):
     """Apply change(entry) to the repo's entry under the lock; never overwrites an unreadable repos.json."""
