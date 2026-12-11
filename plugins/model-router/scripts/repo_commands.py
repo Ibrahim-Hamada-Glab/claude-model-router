@@ -1,4 +1,5 @@
 """Per-repo memory of build and test commands, kept in the router data folder (repos.json)."""
+import errno
 import json
 import os
 import sys
@@ -25,6 +26,8 @@ LOCK_POLL_SECONDS = 0.1
 # Windows refuses to replace or open a file another process is reading or replacing at that moment
 SHARING_RETRIES = 20
 SHARING_RETRY_SECONDS = 0.05
+# Errors a non-blocking lock attempt gives when another process holds the lock; anything else is a real failure
+CONTENTION_ERRNOS = {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK, errno.EDEADLK}
 
 
 class Unreadable(Exception):
@@ -117,7 +120,8 @@ def save(data):
 
 
 def try_lock(fd):
-    """Take the OS lock on the open lock file without waiting; False when another process holds it."""
+    """Take the OS lock on the open lock file without waiting; False when another process holds it.
+    Any other OSError (e.g. ENOLCK on a filesystem without locking) is raised for the caller to report."""
     try:
         if sys.platform == "win32":
             os.lseek(fd, 0, os.SEEK_SET)
@@ -125,8 +129,10 @@ def try_lock(fd):
         else:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return True
-    except OSError:
-        return False
+    except OSError as error:
+        if error.errno in CONTENTION_ERRNOS:
+            return False
+        raise
 
 
 def unlock(fd):
@@ -154,12 +160,17 @@ def locked():
         return
     try:
         deadline = time.monotonic() + LOCK_WAIT_SECONDS
-        while not try_lock(fd):
-            if time.monotonic() > deadline:
-                print(f"warning: {lock} is held by another run; command not remembered", file=sys.stderr)
-                yield False
-                return
-            time.sleep(LOCK_POLL_SECONDS)
+        try:
+            while not try_lock(fd):
+                if time.monotonic() > deadline:
+                    print(f"warning: {lock} is held by another run; command not remembered", file=sys.stderr)
+                    yield False
+                    return
+                time.sleep(LOCK_POLL_SECONDS)
+        except OSError as error:
+            print(f"warning: cannot lock {lock}: {error}; command not remembered", file=sys.stderr)
+            yield False
+            return
         try:
             yield True
         finally:
