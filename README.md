@@ -29,7 +29,7 @@ improves over time. A dashboard app shows where your quota goes and which model 
                                4. review    build gate -> scope check -> reviewer from the OTHER model family -> verifier
                                5. score     result, fix rounds, confirmed bugs, time, tokens -> scores.jsonl
                                6. fix       on FAIL: up to 2 rounds (same model, then one size up), each re-reviewed
- you: merge the branch, or "fix" / "escalate"
+ you: merge the branch (manual "fix" / "escalate" only after the 2 automatic rounds)
 ```
 
 | Piece | What it does |
