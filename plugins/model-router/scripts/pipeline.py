@@ -26,7 +26,7 @@ from review import git, run_review  # noqa: E402
 from route import LEARNINGS_HEADER, claude_env, doctor, load_config, parse_target, plan_info, record_score, route_plan, set_routing_fields  # noqa: E402
 
 PLANS_EXCLUDE = ".plans/"
-LEARN = Path.home() / ".claude" / "hooks" / "learn.py"
+LEARN = Path(__file__).resolve().with_name("learn.py")
 CLAUDE_PROJECTS = Path.home() / ".claude" / "projects"
 MEMORY_HEADER = "## Decisions from memory (auto-matched)"
 # Only decisions and user guidance; user profile and reference memories are not instructions for an implementer
@@ -51,9 +51,7 @@ HOOK_DENIAL_MARKERS = ("denied by pre-tool hook",)
 
 
 def learn(*args):
-    """Run learn.py; return its stdout, or "" when it is missing or fails (learnings never block the pipeline)."""
-    if not LEARN.exists():
-        return ""
+    """Run the bundled learn.py; return its stdout, or "" when it fails (learnings never block the pipeline)."""
     result = subprocess.run([sys.executable, str(LEARN), *args], capture_output=True, text=True, encoding="utf-8")
     if result.returncode != 0:
         print(f"warning: learn.py {args[0]} failed: {result.stderr.strip()[:300]}", file=sys.stderr)

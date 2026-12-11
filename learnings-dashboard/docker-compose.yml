@@ -1,0 +1,11 @@
+services:
+  learnings-dashboard:
+    build: .
+    ports:
+      - "${LEARNINGS_DASHBOARD_PORT:-8086}:8080"
+    environment:
+      Learnings__Root: /repos
+    volumes:
+      # Folder that holds your repos (each with .learnings/learnings.jsonl), read-only.
+      - "${LEARNINGS_ROOT:?set LEARNINGS_ROOT to the folder that holds your repos}:/repos:ro"
+    restart: unless-stopped
