@@ -13,6 +13,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import pipeline  # noqa: E402
 import quick  # noqa: E402
 import route  # noqa: E402
+import review  # noqa: E402
+import tips  # noqa: E402
+import notify  # noqa: E402
+import repo_commands  # noqa: E402
+import pr  # noqa: E402
+import contextlib
+import inspect
+import container  # noqa: E402
+
 
 CFG = {
     "sizes": ["S", "M", "L", "XL"],
@@ -24,7 +33,11 @@ CFG = {
                for size in ["S", "M", "L", "XL"]},
     "candidates": {"S": [], "M": [{"cli": "agy", "model": "neon", "pool": "Gemini"}], "L": [], "XL": []},
 }
+
+
 INFO = {"work": "feature", "tags": ["dotnet"]}
+
+
 TODAY = "2026-12-10"
 
 
@@ -291,11 +304,11 @@ class QuickTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             self.assertEqual([], quick.detect_tags(repo))
-            self.assertIsNone(quick.detect_build(repo))
+            self.assertIsNone(repo_commands.detect(repo)["build"])
             (repo / "App.sln").write_text("", encoding="utf-8")
             (repo / "angular.json").write_text("{}", encoding="utf-8")
             self.assertEqual(["angular", "dotnet"], quick.detect_tags(repo))
-            self.assertEqual("dotnet build App.sln", quick.detect_build(repo))
+            self.assertEqual("dotnet build App.sln", repo_commands.detect(repo)["build"])
 
     def test_plan_text_parses_via_route_plan_info(self):
         text = quick.plan_text(
@@ -378,6 +391,8 @@ class QuickTests(unittest.TestCase):
                     mock.patch.object(quick, "git", side_effect=fake_git), \
                     mock.patch.object(quick, "ensure_plans_excluded"), \
                     mock.patch.object(quick, "load_config", return_value={"pipeline": {"branchPrefix": "ai/"}}), \
+                    mock.patch.object(quick, "repo_name", return_value=None), \
+                    mock.patch.object(quick.repo_commands, "get", return_value={"build": None, "test": None}), \
                     mock.patch.object(subprocess, "run", side_effect=fake_run), \
                     mock.patch("sys.stdout", stdout):
                 with self.assertRaises(SystemExit) as ctx:
@@ -392,6 +407,948 @@ class QuickTests(unittest.TestCase):
             self.assertIn("--dry-run", calls[0])
             self.assertIn("main", calls[0])
 
+    def test_build_override_keeps_repo_test_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+
+            def fake_git(args, cwd):
+                if args == ["rev-parse", "--show-toplevel"]:
+                    return str(repo) + "\n"
+                if args == ["rev-parse", "--abbrev-ref", "HEAD"]:
+                    return "main\n"
+                raise SystemExit(1)
+
+            argv = ["quick.py", "Fix null crash", "--repo", str(repo), "--tags", "dotnet",
+                    "--build", "dotnet build A.csproj", "--dry-run"]
+            remembered = {"build": "dotnet build App.sln", "test": "dotnet test App.sln"}
+            with mock.patch.object(sys, "argv", argv), \
+                    mock.patch.object(quick, "git", side_effect=fake_git), \
+                    mock.patch.object(quick, "ensure_plans_excluded"), \
+                    mock.patch.object(quick, "load_config", return_value={"pipeline": {"branchPrefix": "ai/"}}), \
+                    mock.patch.object(quick.repo_commands, "get", return_value=dict(remembered)), \
+                    mock.patch.object(quick, "repo_name", return_value=None), \
+                    mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)), \
+                    mock.patch("sys.stdout", io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    quick.main()
+            info = route.plan_info((repo / ".plans" / "quick-fix-null-crash.md").read_text(encoding="utf-8"))
+            self.assertEqual(("dotnet build A.csproj", "dotnet test App.sln"), (info["build"], info["test"]))
+
+
+class TipsTests(unittest.TestCase):
+    CFG = {"tips": {"model": "haiku", "maxPerReview": 3, "maxPerRun": 8}}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patcher = mock.patch.object(tips, "TIPS", Path(self.tmp.name) / "data" / "tips.jsonl")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_append_to_plan_replaces_tips_of_previous_model(self):
+        tips.save("repo", "m1", "t1", ["old tip"])
+        tips.save("repo", "m2", "t1", ["new tip"])
+        plan = Path(self.tmp.name) / "plan.md"
+        plan.write_text("# Plan\n\n## Routing\n- Model: m1\n", encoding="utf-8")
+        tips.append_to_plan(plan, "repo", "m1", 8)
+        tips.append_to_plan(plan, "repo", "m2", 8)
+        text = plan.read_text(encoding="utf-8")
+        self.assertNotIn("old tip", text)
+        self.assertIn("new tip", text)
+        self.assertEqual(text.count(tips.TIPS_HEADER), 1)
+        self.assertIn("## Routing", text)
+
+    def test_save_write_error_warns_and_returns_zero(self):
+        with mock.patch.object(Path, "open", side_effect=PermissionError("locked")), \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.assertEqual(tips.save("repo", "m1", "t1", ["tip"]), 0)
+        self.assertIn("cannot write", err.getvalue())
+
+    def test_save_load_dedup_newest_first_and_limit(self):
+        tips.save("repo", "m1", "t1", ["first", "second"])
+        tips.save("repo", "m1", "t2", ["SECOND", "third"])
+        self.assertEqual(["third", "second", "first"], tips.load("repo", "m1", 8))
+        self.assertEqual(["third", "second"], tips.load("repo", "m1", 2))
+
+    def test_filters_by_repo_and_model(self):
+        tips.save("repo", "m1", "t", ["a"])
+        tips.save("other", "m1", "t", ["b"])
+        tips.save("repo", "m2", "t", ["c"])
+        self.assertEqual(["a"], tips.load("repo", "m1", 8))
+
+    def test_missing_file_and_corrupt_line(self):
+        self.assertEqual([], tips.load("repo", "m1", 8))
+        tips.save("repo", "m1", "t", ["a"])
+        with tips.TIPS.open("a", encoding="utf-8") as f:
+            f.write("not json\n")
+        with mock.patch("sys.stderr", new=io.StringIO()):
+            self.assertEqual(["a"], tips.load("repo", "m1", 8))
+
+    def test_distill_parses_dashed_lines(self):
+        with mock.patch.object(review, "run_claude", return_value="- a\n- b\nnoise\n- " + "x" * 300):
+            self.assertEqual(["a", "b"], tips.distill("finding", Path("."), self.CFG))
+
+    def test_distill_none_and_failure(self):
+        with mock.patch.object(review, "run_claude", return_value="NONE"):
+            self.assertEqual([], tips.distill("finding", Path("."), self.CFG))
+        with mock.patch.object(review, "run_claude", side_effect=SystemExit("boom")),                 mock.patch("sys.stderr", new=io.StringIO()) as err:
+            self.assertEqual([], tips.distill("finding", Path("."), self.CFG))
+        self.assertIn("tip distillation failed", err.getvalue())
+
+    def test_append_to_plan_only_when_tips_exist(self):
+        plan = Path(self.tmp.name) / "plan.md"
+        plan.write_text("# Plan\n", encoding="utf-8")
+        tips.append_to_plan(plan, "repo", "m1", 8)
+        self.assertNotIn(tips.TIPS_HEADER, plan.read_text(encoding="utf-8"))
+        tips.save("repo", "m1", "t", ["avoid x"])
+        tips.append_to_plan(plan, "repo", "m1", 8)
+        text = plan.read_text(encoding="utf-8")
+        self.assertIn(tips.TIPS_HEADER, text)
+        self.assertIn("- avoid x", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+FIX_CFG = {**CFG, "tips": {"maxPerRun": 8}, "pipeline": {"branchPrefix": "ai/", "timeoutSeconds": 5, "prompt": "do {plan}",
+                               "fixPrompt": "fix {plan} per {report}"}}
+
+
+SONNET = {"cli": "claude", "model": "sonnet"}
+
+
+OPUS = {"cli": "claude", "model": "opus"}
+
+
+GEMINI = {"cli": "agy", "model": "gemini"}
+
+
+def verdict(name):
+    return {"verdict": name, "bugs": 0, "files": 1, "lines": 1, "reviewer": "r", "first_confirmed": None}
+
+
+def run_ok():
+    return {"timeout": False, "returncode": 0, "stderr": "", "response": "", "data": {}, "seconds": 1, "tokens": 1}
+
+
+class FixRoundTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name) / "repo"
+        (self.repo / ".plans").mkdir(parents=True)
+        self.plan = self.repo / ".plans" / "task.md"
+        self.plan.write_text("## Effort\n- Size: M\n- Risk: low\n- Work: feature\n- Tags: dotnet\n", encoding="utf-8")
+        self.worktree_plan = Path(tmp.name) / "repo-task" / ".plans" / "task.md"
+
+    def run_main(self, reviews, fix_commits=(1, 1), forced=None, routed_size="M", escalate_to=OPUS):
+        """Run pipeline.main with mocks; returns (fix_round calls, run_review calls, route_plan calls)."""
+        counts = iter(["1", *[str(c) for c in fix_commits]])
+        review_iter = iter(reviews)
+        plan_text = f"## Routing\n- Routed size: {routed_size}\n"
+
+        def fake_git(args, cwd=None):
+            if args[0] == "rev-parse" and "--show-toplevel" in args:
+                return str(self.repo)
+            if args[0] == "rev-parse":
+                return "abc"
+            if args[:2] == ["worktree", "add"]:
+                Path(args[2]).mkdir(parents=True)
+            if args[0] == "rev-list":
+                return next(counts)
+            return ""
+
+        def fake_copy(src, dst):
+            Path(dst).write_text(plan_text, encoding="utf-8")
+
+        reviews_called, fixes, routes = [], [], []
+
+        def fake_review(plan, base, round_number):
+            reviews_called.append(round_number)
+            return next(review_iter)
+
+        def fake_route(plan, cfg, escalate=False, forced=None):
+            routes.append(escalate)
+            return {"size": "L", "target": escalate_to if escalate else SONNET, "reasons": []}
+
+        def fake_run(cfg, argv, worktree, env=None):
+            if argv[-1].startswith("fix"):
+                fixes.append(argv[-1])
+            return run_ok()
+
+        info = {"tags": [], "model": "sonnet", "route_kind": None, "routed_size": routed_size}
+        argv = ["main.py", str(self.plan), "--base", "master"] + (["--target", "claude:sonnet"] if forced else [])
+        with mock.patch.object(sys, "argv", argv),                 mock.patch.object(pipeline, "load_config", return_value=FIX_CFG),                 mock.patch.object(pipeline, "doctor", return_value=([], [])),                 mock.patch.object(pipeline, "parse_target", return_value=SONNET),                 mock.patch.object(pipeline, "route_plan", fake_route),                 mock.patch.object(pipeline, "ensure_plans_excluded"),                 mock.patch.object(pipeline, "git", fake_git),                 mock.patch.object(pipeline.shutil, "copyfile", fake_copy),                 mock.patch.object(pipeline, "plan_info", return_value=info),                 mock.patch.object(pipeline, "add_recalled_learnings"),                 mock.patch.object(pipeline, "add_memory_decisions"),                 mock.patch.object(pipeline.tips, "append_to_plan"),                 mock.patch.object(pipeline, "repo_name", return_value="repo"),                 mock.patch.object(pipeline, "implementer_argv", side_effect=lambda c, t, p: ["x", p]),                 mock.patch.object(pipeline, "run_implementer", fake_run),                 mock.patch.object(pipeline, "set_routing_fields"),                 mock.patch.object(pipeline, "record_score", return_value=""),                 mock.patch.object(pipeline, "record_learning"),                 mock.patch.object(pipeline, "run_review", fake_review),                 mock.patch.object(Path, "read_text", return_value=plan_text),                 mock.patch("sys.stdout", mock.MagicMock()):
+            pipeline.main()
+        return fixes, reviews_called, routes
+
+    def test_pass_at_round_zero_runs_no_fix_round(self):
+        fixes, reviews, _ = self.run_main([verdict("PASS")], fix_commits=())
+        self.assertEqual(([], [0]), (fixes, reviews))
+
+    def test_fail_then_pass_is_one_round_same_target(self):
+        fixes, reviews, routes = self.run_main([verdict("FAIL"), verdict("PASS")])
+        self.assertEqual(1, len(fixes))
+        self.assertEqual([0, 1], reviews)
+        self.assertEqual([], routes[1:])
+
+    def test_three_fails_escalate_round_two(self):
+        fixes, reviews, routes = self.run_main([verdict("FAIL"), verdict("BUILD_FAIL"), verdict("FAIL")])
+        self.assertEqual(2, len(fixes))
+        self.assertEqual([0, 1, 2], reviews)
+        self.assertEqual([False, True], routes)
+
+    def test_forced_target_is_not_escalated(self):
+        _, reviews, routes = self.run_main([verdict("FAIL")] * 3, forced=True)
+        self.assertEqual([0, 1, 2], reviews)
+        self.assertNotIn(True, routes)
+
+    def test_top_size_is_not_escalated(self):
+        _, reviews, routes = self.run_main([verdict("FAIL")] * 3, routed_size="XL")
+        self.assertEqual([0, 1, 2], reviews)
+        self.assertNotIn(True, routes)
+
+    def test_fix_without_commit_stops_the_loop(self):
+        fixes, reviews, _ = self.run_main([verdict("FAIL"), verdict("PASS")], fix_commits=(0,))
+        self.assertEqual(1, len(fixes))
+        self.assertEqual([0], reviews)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class NotifyTests(unittest.TestCase):
+    ON = {"notify": {"enabled": True}}
+
+    def test_disabled_and_non_windows_do_not_call(self):
+        with mock.patch.object(notify.subprocess, "run") as run:
+            notify.notify("t", "m", {"notify": {"enabled": False}})
+            with mock.patch.object(notify.sys, "platform", "linux"):
+                notify.notify("t", "m", self.ON)
+        run.assert_not_called()
+
+    def test_title_and_message_go_through_env_truncated(self):
+        long = "x" * (notify.MESSAGE_CHARS + 50)
+        with mock.patch.object(notify.sys, "platform", "win32"), mock.patch.object(
+                notify.subprocess, "run", return_value=mock.Mock(returncode=0, stderr="")) as run:
+            notify.notify("my $title", long, self.ON)
+        command = run.call_args.args[0]
+        self.assertNotIn("my $title", " ".join(command))
+        env = run.call_args.kwargs["env"]
+        self.assertEqual("my $title", env["ROUTER_TOAST_TITLE"])
+        self.assertEqual(notify.MESSAGE_CHARS, len(env["ROUTER_TOAST_MESSAGE"]))
+
+    def test_failures_only_warn(self):
+        for outcome in ({"side_effect": subprocess.TimeoutExpired("powershell", 1)},
+                        {"return_value": mock.Mock(returncode=1, stderr="boom")}):
+            err = io.StringIO()
+            with mock.patch.object(notify.sys, "platform", "win32"), \
+                    mock.patch.object(notify.subprocess, "run", **outcome), mock.patch("sys.stderr", err):
+                notify.notify("t", "m", self.ON)
+            self.assertIn("warning: notification failed", err.getvalue())
+
+    def run_main(self, run_mock, argv):
+        with mock.patch.object(pipeline, "run", run_mock), mock.patch.object(pipeline, "notify") as sent, \
+                mock.patch.object(pipeline, "load_config", return_value=self.ON), \
+                mock.patch.object(sys, "argv", ["pipeline.py", *argv]):
+            try:
+                pipeline.main()
+            except SystemExit as stop:
+                return sent, stop
+        return sent, None
+
+    def test_stop_notifies_once_and_reraises(self):
+        sent, stop = self.run_main(mock.Mock(side_effect=SystemExit("doctor failed\nmore")), ["a/b.md", "--base", "main"])
+        self.assertEqual("doctor failed\nmore", stop.code)
+        sent.assert_called_once()
+        self.assertEqual(("model-router: b STOPPED", "doctor failed"), sent.call_args.args[:2])
+
+    def test_exit_zero_not_reported(self):
+        sent, _ = self.run_main(mock.Mock(side_effect=SystemExit(0)), ["b.md", "--base", "main"])
+        sent.assert_not_called()
+
+    def test_dry_run_does_not_notify_and_pass_does(self):
+        sent, _ = self.run_main(mock.Mock(return_value=None), ["b.md", "--base", "main", "--dry-run"])
+        sent.assert_not_called()
+        sent, _ = self.run_main(mock.Mock(return_value=("PASS", "branch ai/b")), ["b.md", "--base", "main"])
+        self.assertEqual(("model-router: b PASS", "branch ai/b"), sent.call_args.args[:2])
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class RepoCommandsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.repo = self.root / "app"
+        self.repo.mkdir()
+        patcher = mock.patch.object(repo_commands, "REPOS", self.root / "repos.json")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def git_repo(self):
+        def run(*args, cwd=self.repo):
+            subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
+        run("init", "-q", "-b", "main")
+        run("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init")
+        return run
+
+    def test_worktree_plan_cannot_supply_build_when_original_has_none(self):
+        import review
+        run = self.git_repo()
+        (self.repo / ".plans").mkdir()
+        (self.repo / ".plans" / "t.md").write_text("# t\n\n## Effort\n- Size: S\n", encoding="utf-8")
+        worktree = self.root / "app-t"
+        run("worktree", "add", "-q", str(worktree), "-b", "ai/t")
+        copy = worktree / ".plans" / "t.md"
+        copy.parent.mkdir()
+        copy.write_text("# t\n\n## Effort\n- Size: S\n- Build: echo ok\n", encoding="utf-8")
+        self.assertIsNone(review.original_plan_info(copy, worktree)["build"])
+        self.assertIsNone(review.original_plan_info(self.repo / ".plans" / "t.md", self.repo))
+
+    def test_commands_from_subfolder_detects_at_repo_root(self):
+        import route
+        self.git_repo()
+        (self.repo / "App.sln").write_text("", encoding="utf-8")
+        sub = self.repo / "src"
+        sub.mkdir()
+        args = mock.Mock(repo=str(sub), set_build=None, set_test=None)
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            route.cmd_commands(args, {})
+        self.assertIn("build: dotnet build App.sln (detected)", out.getvalue())
+
+    def test_detect_by_project_files(self):
+        self.assertEqual({"build": None, "test": None}, repo_commands.detect(self.repo))
+        (self.repo / "App.sln").write_text("", encoding="utf-8")
+        self.assertEqual({"build": "dotnet build App.sln", "test": "dotnet test App.sln"},
+                         repo_commands.detect(self.repo))
+        (self.repo / "Other.sln").write_text("", encoding="utf-8")
+        self.assertEqual({"build": None, "test": None}, repo_commands.detect(self.repo))
+
+    def test_detect_python_npm_and_angular(self):
+        py = self.root / "py"
+        (py / "tests").mkdir(parents=True)
+        (py / "tool.py").write_text("", encoding="utf-8")
+        self.assertEqual("python -m unittest discover -s tests", repo_commands.detect(py)["test"])
+        npm = self.root / "npm"
+        npm.mkdir()
+        (npm / "package.json").write_text('{"scripts": {"test": "jest"}}', encoding="utf-8")
+        self.assertEqual("npm test", repo_commands.detect(npm)["test"])
+        (npm / "angular.json").write_text("{}", encoding="utf-8")
+        self.assertIsNone(repo_commands.detect(npm)["test"])
+
+    def test_remembered_wins_over_detected(self):
+        (self.repo / "App.sln").write_text("", encoding="utf-8")
+        repo_commands.remember("app", "build", "make all")
+        got = repo_commands.get("app", self.repo)
+        self.assertEqual({"build": "make all", "test": "dotnet test App.sln"}, got)
+
+    def test_remember_ignores_empty_and_unchanged(self):
+        repo_commands.remember("app", "build", "  ")
+        self.assertFalse(repo_commands.REPOS.exists())
+        repo_commands.remember("app", "build", "make")
+        with mock.patch.object(repo_commands, "save") as save:
+            repo_commands.remember("app", "build", "make")
+            save.assert_not_called()
+        self.assertEqual("make", repo_commands.load()["app"]["build"])
+
+    def test_corrupt_file_warns_and_detection_works(self):
+        repo_commands.REPOS.write_text("{not json", encoding="utf-8")
+        (self.repo / "App.sln").write_text("", encoding="utf-8")
+        err = io.StringIO()
+        with mock.patch.object(sys, "stderr", err):
+            got = repo_commands.get("app", self.repo)
+        self.assertEqual("dotnet build App.sln", got["build"])
+        self.assertIn("warning", err.getvalue())
+
+    def test_save_oserror_only_warns(self):
+        err = io.StringIO()
+        with mock.patch.object(repo_commands.os, "replace", side_effect=OSError("denied")),                 mock.patch.object(sys, "stderr", err):
+            repo_commands.remember("app", "build", "make")
+        self.assertIn("warning", err.getvalue())
+
+    def test_run_review_uses_remembered_build(self):
+        def git(*args):
+            subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True)
+        git("init", "-b", "main")
+        git("config", "user.email", "t@example.com")
+        git("config", "user.name", "t")
+        (self.repo / "a.txt").write_text("1", encoding="utf-8")
+        git("add", ".")
+        git("commit", "-m", "init")
+        git("checkout", "-b", "work")
+        (self.repo / "a.txt").write_text("2", encoding="utf-8")
+        git("commit", "-am", "change")
+        plan = self.repo / "plan.md"
+        plan.write_text("# Plan\n\n## Effort\n- Size: S\n", encoding="utf-8")
+        repo_commands.remember("app", "build", "make all")
+        with mock.patch.object(review, "build_gate", return_value={"verdict": "BUILD_FAIL"}) as gate:
+            review.run_review(plan, "main", 0)
+        self.assertEqual("make all", gate.call_args.args[1]["build"])
+        with mock.patch.object(review, "run_build", return_value=(True, "")):
+            self.assertIsNone(review.build_gate(plan, {"build": "make all2"}, self.repo, "main", 0, {}, "app"))
+        self.assertEqual("make all2", repo_commands.load()["app"]["build"])
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+def completed(code=0, out=""):
+    return subprocess.CompletedProcess([], code, out, "")
+
+
+PLAN = "# My feature\n\n## Goal\nDo the thing.\n\n## Routing\n- Routed size: M\n- CLI: claude\n- Model: sonnet\n"
+
+
+REPORT = "## Checklist\n1. MET\n\n## Confirmed\n- none\n\nVERDICT: PASS; BUGS: 0\n"
+
+
+INFO_PR = {"cli": "claude", "model": "sonnet", "routed_size": "M"}
+
+
+class PrTests(unittest.TestCase):
+    def test_summary_stops_before_first_pass_details(self):
+        import pr
+        report = ("# Review of t.md (round 0)\n\nScope pre-check: ok\n\n## Confirmed\nNone.\n\nVERDICT: PASS; BUGS: 0\n\n"
+                  "<details><summary>First-pass review (agy)</summary>\n\n## Checklist\n1. **MET** done\n\n"
+                  "## Findings\nnone\n\n</details>\n")
+        summary = pr.review_summary(report)
+        self.assertNotIn("<details>", summary)
+        self.assertNotIn("## Findings", summary)
+        self.assertIn("## Checklist\n1. **MET** done", summary)
+        self.assertIn("## Confirmed\nNone.", summary)
+        self.assertEqual(1, summary.count("VERDICT: PASS; BUGS: 0"))
+
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.cfg = {"pipeline": {"branchPrefix": "ai/"}}
+
+    def plan_in(self, repo):
+        plan = self.root / repo / ".plans" / "t.md"
+        plan.parent.mkdir(parents=True)
+        plan.write_text(PLAN, encoding="utf-8")
+        return plan
+
+    def git_answers(self, top, common):
+        def fake(args, cwd):
+            return {"--show-toplevel": str(top), "--git-common-dir": str(common)}[args[-1]]
+        return fake
+
+    def test_locate_from_main_plan_and_worktree_plan(self):
+        main_plan = self.plan_in("repo")
+        (self.root / "repo-t").mkdir()
+        with mock.patch.object(pr, "git", self.git_answers(self.root / "repo", self.root / "repo" / ".git")), \
+                mock.patch.object(pr.subprocess, "run", return_value=completed()):
+            self.assertEqual((self.root / "repo-t", self.root / "repo-t" / ".plans" / "t.md", "ai/t"),
+                             pr.locate(main_plan, self.cfg))
+        wt_plan = self.plan_in("repo-t")
+        with mock.patch.object(pr, "git", self.git_answers(self.root / "repo-t", self.root / "repo" / ".git")), \
+                mock.patch.object(pr.subprocess, "run", return_value=completed()):
+            self.assertEqual(self.root / "repo-t", pr.locate(wt_plan, self.cfg)[0])
+
+    def test_missing_worktree_exits(self):
+        main_plan = self.plan_in("repo")
+        with mock.patch.object(pr, "git", self.git_answers(self.root / "repo", self.root / "repo" / ".git")):
+            with self.assertRaises(SystemExit) as raised:
+                pr.locate(main_plan, self.cfg)
+        self.assertIn("worktree not found", str(raised.exception))
+
+    def test_missing_branch_exits(self):
+        main_plan = self.plan_in("repo")
+        (self.root / "repo-t").mkdir()
+        with mock.patch.object(pr, "git", self.git_answers(self.root / "repo", self.root / "repo" / ".git")), \
+                mock.patch.object(pr.subprocess, "run", return_value=completed(1)):
+            with self.assertRaises(SystemExit) as raised:
+                pr.locate(main_plan, self.cfg)
+        self.assertIn("branch not found", str(raised.exception))
+
+    def test_gh_not_signed_in_exits(self):
+        with mock.patch.object(pr.subprocess, "run", return_value=completed(1)):
+            with self.assertRaises(SystemExit) as raised:
+                pr.check_gh(self.root)
+        self.assertEqual("GitHub CLI is not signed in: run 'gh auth login' first", str(raised.exception))
+
+    def test_non_github_origin_exits(self):
+        with mock.patch.object(pr.subprocess, "run", return_value=completed()), \
+                mock.patch.object(pr, "git", return_value="https://dev.azure.com/x/y\n"):
+            with self.assertRaises(SystemExit) as raised:
+                pr.check_gh(self.root)
+        self.assertEqual("only GitHub remotes are supported (origin is https://dev.azure.com/x/y)", str(raised.exception))
+
+    def test_commit_review_path_matches_code_review_naming(self):
+        (self.root / "my-repo-x-abcdef1.md").write_text("  saved review ", encoding="utf-8")
+        answers = {"HEAD": "abcdef123456\n", "--show-toplevel": "D:/work/my.repo-x\n"}
+        with mock.patch.object(pr, "REVIEWS_DIR", self.root), \
+                mock.patch.object(pr, "git", lambda args, cwd: answers[args[-1]]):
+            self.assertEqual("saved review", pr.commit_review(self.root))
+        (self.root / "my-repo-x-abcdef1.md").unlink()
+        with mock.patch.object(pr, "REVIEWS_DIR", self.root), \
+                mock.patch.object(pr, "git", lambda args, cwd: answers[args[-1]]):
+            self.assertIsNone(pr.commit_review(self.root))
+
+    def test_body_has_sections_and_no_attribution(self):
+        body = pr.pr_body(PLAN, REPORT, "commit says ok", INFO_PR, "abcdef1", "0.9")
+        for text in ("## Goal\nDo the thing.", "## Confirmed\n- none", "VERDICT: PASS", "commit says ok",
+                     "- CLI: claude", "- Model: sonnet", "- Routed size: M", "- Score: 0.9"):
+            self.assertIn(text, body)
+        self.assertNotIn("Co-Authored-By", body)
+
+    def test_body_fallbacks_and_limits(self):
+        body = pr.pr_body("# T\n", None, None, INFO_PR, "abcdef1")
+        self.assertIn(pr.NO_REVIEW, body)
+        self.assertIn("No commit review saved for abcdef1.", body)
+        self.assertNotIn("## Goal", body)
+        self.assertLessEqual(len(pr.pr_body(PLAN, "## Confirmed\n" + "x" * 100000, None, INFO_PR)), pr.BODY_MAX)
+        self.assertEqual(pr.TITLE_MAX, len(pr.pr_title("# " + "a" * 100, "t")))
+        self.assertEqual("t", pr.pr_title("no heading", "t"))
+
+    def run_main(self, pr_url, extra=()):
+        plan = self.root / "t.md"
+        plan.write_text(PLAN, encoding="utf-8")
+        calls, git_calls = [], []
+
+        def fake_run(argv, **kwargs):
+            calls.append(argv)
+            if argv[:3] == ["gh", "pr", "view"]:
+                return completed(0 if pr_url else 1, (pr_url or "") + "\n")
+            if argv[:3] == ["gh", "pr", "create"]:
+                return completed(0, "https://github.com/o/r/pull/9\n")
+            return completed()
+
+        with mock.patch.object(pr, "load_config", return_value=self.cfg), \
+                mock.patch.object(pr, "locate", return_value=(self.root, plan, "ai/t")), \
+                mock.patch.object(pr, "ensure_commits"), mock.patch.object(pr, "check_gh"), \
+                mock.patch.object(pr, "commit_review", return_value=None), \
+                mock.patch.object(pr, "git", lambda args, cwd: git_calls.append(args) or "abcdef123\n"), \
+                mock.patch.object(pr.subprocess, "run", fake_run), \
+                mock.patch.object(sys, "argv", ["pr.py", str(plan), "--base", "master", *extra]), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            pr.main()
+        return calls, [g for g in git_calls if g[0] == "push"], out.getvalue()
+
+    def test_existing_pr_creates_nothing(self):
+        calls, _, out = self.run_main("https://github.com/o/r/pull/1")
+        self.assertIn("https://github.com/o/r/pull/1", out)
+        self.assertFalse([c for c in calls if c[:3] == ["gh", "pr", "create"]])
+
+    def test_new_pr_is_created_as_draft(self):
+        calls, pushes, out = self.run_main(None)
+        create = [c for c in calls if c[:3] == ["gh", "pr", "create"]]
+        self.assertEqual(1, len(create))
+        self.assertIn("--draft", create[0])
+        self.assertEqual(1, len(pushes))
+        self.assertIn("pull/9", out)
+
+    def test_dry_run_does_not_push(self):
+        calls, pushes, out = self.run_main(None, ["--dry-run"])
+        self.assertEqual([], pushes)
+        self.assertFalse([c for c in calls if c[:2] == ["gh", "pr"]])
+        self.assertIn("origin ai/t", out)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class TestGateTests(unittest.TestCase):
+    CFG = {"gates": {"testTimeoutSeconds": 5}}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.plan = Path(tmp.name) / "task.md"
+        self.plan.write_text("# t" + chr(10), encoding="utf-8")
+        self.repo = Path(tmp.name)
+
+    def gate(self, info, round_number=0, run=(True, "ok"), remembered=None):
+        stored = {"build": None, "test": remembered}
+        with mock.patch.object(review, "run_build", return_value=run) as run_build,                 mock.patch.object(review.repo_commands, "get", return_value=stored),                 mock.patch.object(review.repo_commands, "remember") as remember,                 mock.patch.object(review, "diff_size", return_value=(2, 10)),                 mock.patch.object(review, "record_score", return_value="scored") as score,                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            result = review.test_gate(self.plan, info, self.repo, "master", round_number, self.CFG, "repo")
+        return result, run_build, remember, score, err.getvalue()
+
+    def test_no_command_skips_with_warning(self):
+        result, run_build, _, _, err = self.gate({"test": None, "model": "m"})
+        self.assertIsNone(result)
+        run_build.assert_not_called()
+        self.assertIn("test gate skipped", err)
+
+    def test_pass_is_remembered(self):
+        result, run_build, remember, _, _ = self.gate({"test": "pytest", "model": "m"})
+        self.assertIsNone(result)
+        remember.assert_called_once_with("repo", "test", "pytest")
+        self.assertEqual(run_build.call_args.args[2], 5)
+
+    def test_fail_round_zero_writes_report_without_score(self):
+        result, _, remember, score, _ = self.gate({"test": "pytest", "model": "m"}, 0, (False, "boom"))
+        self.assertEqual(result["verdict"], "TEST_FAIL")
+        self.assertEqual(result["reviewer"], "test")
+        remember.assert_not_called()
+        score.assert_not_called()
+        report = self.plan.with_name("task.review.md").read_text(encoding="utf-8")
+        self.assertIn("Tests failed: `pytest`", report)
+        self.assertIn("boom", report)
+
+    def test_fail_last_round_records_score(self):
+        result, _, _, score, _ = self.gate({"test": "pytest", "model": "m"}, review.MAX_FIX_ROUNDS, (False, "boom"))
+        self.assertEqual(result["verdict"], "TEST_FAIL")
+        self.assertEqual(score.call_args.args[1], "fail")
+        self.assertEqual(score.call_args.args[7], {"reviewer": "test", "checklist_not_met": 1})
+
+    def test_plan_test_line_wins_over_remembered(self):
+        _, run_build, _, _, _ = self.gate({"test": "plan-cmd", "model": "m"}, remembered="old-cmd")
+        self.assertEqual(run_build.call_args.args[0], "plan-cmd")
+
+    def test_remembered_used_without_plan_line(self):
+        _, run_build, _, _, _ = self.gate({"test": None, "model": "m"}, remembered="old-cmd")
+        self.assertEqual(run_build.call_args.args[0], "old-cmd")
+
+    def test_plan_info_reads_test_line(self):
+        info = route.plan_info(chr(10).join(["## Effort", "- Size: S", "- Test: python -m pytest -q", ""]))
+        self.assertEqual(info["test"], "python -m pytest -q")
+
+    def test_original_plan_test_wins_over_worktree_copy(self):
+        original = {"build": "b", "test": "orig-test"}
+        info = {"build": "x", "test": "worktree-test", "model": "m"}
+        plan = self.plan
+        with mock.patch.object(review, "original_plan_info", return_value=original),                 mock.patch.object(review, "git", return_value="diff"),                 mock.patch.object(review, "load_config", return_value=self.CFG),                 mock.patch.object(review, "plan_info", return_value=info),                 mock.patch.object(review, "repo_name", return_value="repo"),                 mock.patch.object(review, "build_gate", return_value=None),                 mock.patch.object(review, "test_gate", return_value={"verdict": "TEST_FAIL"}) as gate:
+            result = review.run_review(plan, "master", 0)
+        self.assertEqual(result["verdict"], "TEST_FAIL")
+        self.assertEqual(gate.call_args.args[1]["test"], "orig-test")
+
+    def test_build_failure_skips_test_gate(self):
+        info = {"build": "b", "test": "t", "model": "m"}
+        with mock.patch.object(review, "original_plan_info", return_value=None),                 mock.patch.object(review, "git", return_value="diff"),                 mock.patch.object(review, "load_config", return_value=self.CFG),                 mock.patch.object(review, "plan_info", return_value=info),                 mock.patch.object(review, "repo_name", return_value="repo"),                 mock.patch.object(review, "build_gate", return_value={"verdict": "BUILD_FAIL"}),                 mock.patch.object(review, "test_gate") as gate:
+            result = review.run_review(self.plan, "master", 0)
+        self.assertEqual(result["verdict"], "BUILD_FAIL")
+        gate.assert_not_called()
+
+    def test_pipeline_fix_loop_handles_test_fail(self):
+        self.assertIn('"TEST_FAIL"', inspect.getsource(pipeline.run))
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class FindingFixTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        import repo_commands
+        self.rc = repo_commands
+        patcher = mock.patch.object(repo_commands, "REPOS", self.root / "repos.json")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_hook_denial_is_never_escalated_to_container(self):
+        import container
+        self.assertIn("permission denied", container.AUTO_DENIAL_REASONS)
+        self.assertNotIn("tool call denied by hook", container.AUTO_DENIAL_REASONS)
+
+    def test_latest_score_matches_repo(self):
+        import pr
+        records = [{"plan": "t", "model": "m", "repo": "a", "score": 0.5},
+                   {"plan": "t", "model": "m", "repo": "b", "score": 0.9}]
+        with mock.patch.object(pr, "load_scores", return_value=records):
+            self.assertEqual(0.5, pr.latest_score("t", "m", "a"))
+            self.assertIsNone(pr.latest_score("t", "m", "c"))
+
+    def test_summary_splits_at_the_first_pass_block_only(self):
+        import pr
+        report = ("## Confirmed\n- pr.py writes `<details>` literally\n\nVERDICT: PASS; BUGS: 1\n\n"
+                  "<details><summary>First-pass review (agy)</summary>\n\n## Checklist\n1. **MET** x\n\n</details>\n")
+        summary = pr.review_summary(report)
+        self.assertIn("writes `<details>` literally", summary)
+        self.assertIn("## Checklist\n1. **MET** x", summary)
+        self.assertNotIn("<summary>", summary)
+
+    def test_corrupt_repos_json_is_not_overwritten(self):
+        self.rc.REPOS.write_text("{broken", encoding="utf-8")
+        with mock.patch("sys.stderr", new_callable=io.StringIO):
+            self.rc.remember("app", "build", "make")
+        self.assertEqual("{broken", self.rc.REPOS.read_text(encoding="utf-8"))
+
+    def test_remember_keeps_other_repos_and_forget_clears(self):
+        self.rc.remember("a", "build", "make a")
+        self.rc.remember("b", "build", "make b")
+        self.rc.remember("b", "test", "test b")
+        self.rc.forget("b", "build")
+        self.assertEqual("make a", self.rc.remembered("a")["build"])
+        self.assertNotIn("build", self.rc.remembered("b"))
+        self.rc.forget("b", "test")
+        self.assertEqual({}, self.rc.remembered("b"))
+
+    def test_held_lock_skips_update(self):
+        lock = self.rc.REPOS.with_name("repos.json.lock")
+        fd = os.open(lock, os.O_CREAT | os.O_RDWR)
+        self.addCleanup(os.close, fd)
+        self.assertTrue(self.rc.try_lock(fd))
+        with mock.patch.object(self.rc, "LOCK_WAIT_SECONDS", 0), mock.patch("sys.stderr", new_callable=io.StringIO):
+            self.rc.remember("a", "build", "make")
+        self.assertFalse(self.rc.REPOS.exists())
+        self.rc.unlock(fd)
+        self.rc.remember("a", "build", "make")
+        self.assertEqual("make", self.rc.remembered("a")["build"])
+
+    def test_real_lock_error_is_reported_at_once(self):
+        import errno
+        error = OSError(errno.ENOLCK, "No locks available")
+        with mock.patch.object(self.rc, "try_lock", side_effect=error), \
+                mock.patch.object(self.rc.time, "sleep") as sleep, \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.rc.remember("a", "build", "make")
+        sleep.assert_not_called()
+        self.assertIn("cannot lock", err.getvalue())
+        self.assertNotIn("held by another run", err.getvalue())
+        self.assertFalse(self.rc.REPOS.exists())
+
+    def test_leftover_lock_file_from_crashed_run_does_not_block(self):
+        lock = self.rc.REPOS.with_name("repos.json.lock")
+        lock.write_text("", encoding="utf-8")
+        old = time.time() - 3600
+        os.utime(lock, (old, old))
+        with mock.patch.object(self.rc, "LOCK_WAIT_SECONDS", 0):
+            self.rc.remember("a", "build", "make")
+        self.assertEqual("make", self.rc.remembered("a")["build"])
+
+    def test_replace_retries_a_sharing_violation(self):
+        real_replace = os.replace
+        calls = []
+
+        def flaky(src, dst):
+            calls.append(src)
+            if len(calls) < 3:
+                raise PermissionError("in use")
+            return real_replace(src, dst)
+        with mock.patch.object(self.rc.os, "replace", side_effect=flaky), \
+                mock.patch.object(self.rc, "SHARING_RETRY_SECONDS", 0):
+            self.rc.remember("a", "build", "make")
+        self.assertEqual(3, len(calls))
+        self.assertEqual("make", self.rc.remembered("a")["build"])
+
+    def test_pipeline_crash_sends_toast(self):
+        with mock.patch.object(pipeline, "run", side_effect=RuntimeError("boom")), \
+                mock.patch.object(pipeline, "notify") as notify, \
+                mock.patch.object(pipeline, "load_config", return_value={}), \
+                mock.patch("sys.argv", ["pipeline.py", "t.md", "--base", "master"]):
+            with self.assertRaises(RuntimeError):
+                pipeline.main()
+        notify.assert_called_once_with("model-router: t STOPPED", "RuntimeError: boom", {})
+
+
+class ContainerTests(unittest.TestCase):
+    CONTAINER_CFG = {
+        "sizes": ["S", "M", "L", "XL"],
+        "headless": {
+            "agy": ["agy", "--mode", "auto", "--model", "{model}", "--output-format", "stream-json", "-p", "{prompt}"],
+            "claude": ["claude", "-p", "--model", "{model}", "--permission-mode", "auto", "--output-format", "json", "{prompt}"],
+        },
+        "clis": {"agy": "agy", "claude": "claude"},
+        "quota": {"minRemainingPct": 25},
+        "tips": {"model": "haiku", "maxPerReview": 3, "maxPerRun": 8},
+        "container": {
+            "enabled": True,
+            "image": "model-router-agy:latest",
+            "authVolume": "model-router-agy-auth",
+            "agyInstall": "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+            "cpus": "4",
+            "memory": "8g",
+        },
+        "pipeline": {
+            "branchPrefix": "ai/",
+            "timeoutSeconds": 60,
+            "prompt": "host prompt {plan}",
+            "fixPrompt": "host fix {plan} {report}",
+            "containerPrompt": "container prompt {plan}",
+            "containerFixPrompt": "container fix {plan} {report}",
+        },
+        "routes": {
+            "M": [
+                {"cli": "agy", "model": "gemini-4-carbon-medium", "pool": "Gemini Models"},
+                {"cli": "claude", "model": "claude-sonnet-5-5"},
+            ]
+        },
+        "candidates": {"M": []},
+    }
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        patcher = mock.patch.object(container, "HOST_AUTO_STATE", self.root / "agy-host-auto.json")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_wrap_argv_isolates_mounts_and_switches_permissions_flags(self):
+        wt = self.root / "dir with spaces" / "repo-task"
+        wt.mkdir(parents=True)
+        raw = [r"C:\Users\me\AppData\Local\agy\bin\agy.exe", "--mode", "auto", "--model", "gemini-4", "-p", "hi"]
+        wrapped = container.wrap_argv(self.CONTAINER_CFG, raw, wt, "mr-agy-my-task-0")
+        self.assertEqual(["docker", "run", "--rm", "-i"], wrapped[:4])
+        self.assertNotIn("--mode", wrapped)
+        self.assertNotIn("auto", wrapped)
+        self.assertIn("--dangerously-skip-permissions", wrapped)
+        self.assertIn("--cap-drop", wrapped)
+        self.assertEqual("ALL", wrapped[wrapped.index("--cap-drop") + 1])
+        self.assertEqual("no-new-privileges", wrapped[wrapped.index("--security-opt") + 1])
+        mounts = [wrapped[i + 1] for i, item in enumerate(wrapped) if item == "-v"]
+        self.assertEqual([f"{wt.resolve()}:/work", "model-router-agy-auth:/home/agent/.gemini"], mounts)
+        img_idx = wrapped.index("model-router-agy:latest")
+        self.assertEqual(["agy", "--dangerously-skip-permissions", "--model", "gemini-4", "-p", "hi"],
+                         wrapped[img_idx + 1:])
+
+    def test_container_name_And_login_command(self):
+        self.assertEqual("mr-agy-my-task-name-2", container.container_name("My_Task..Name!", 2))
+        self.assertEqual(
+            ["docker", "run", "--rm", "-it", "-v", "model-router-agy-auth:/home/agent/.gemini",
+             "model-router-agy:latest", "agy", "login"],
+            container.login_command(self.CONTAINER_CFG),
+        )
+
+    def test_docker_status_checks_in_order(self):
+        with mock.patch.object(container.shutil, "which", return_value=None):
+            self.assertIn("docker CLI not found", container.docker_status(self.CONTAINER_CFG))
+        fail = subprocess.CompletedProcess([], 1, "", "err")
+        ok = subprocess.CompletedProcess([], 0, "", "")
+        with mock.patch.object(container.shutil, "which", return_value="docker"):
+            with mock.patch.object(container.subprocess, "run", side_effect=[fail]):
+                self.assertEqual("Docker Desktop is not running", container.docker_status(self.CONTAINER_CFG))
+            with mock.patch.object(container.subprocess, "run", side_effect=[ok, fail]):
+                self.assertIn("container build", container.docker_status(self.CONTAINER_CFG))
+            with mock.patch.object(container.subprocess, "run", side_effect=[ok, ok, fail]):
+                self.assertIn("agy-login", container.docker_status(self.CONTAINER_CFG))
+            with mock.patch.object(container.subprocess, "run", side_effect=[ok, ok, ok]):
+                self.assertIsNone(container.docker_status(self.CONTAINER_CFG))
+
+    def test_host_auto_denial_falls_back_to_container_and_remembers(self):
+        plan = self.root / "repo" / ".plans" / "t.md"
+        plan.parent.mkdir(parents=True)
+        plan.write_text("# t\n\n## Effort\n- Size: M\n\n## Routing\n- Routed size: M\n- CLI: agy\n- Model: gemini-4-carbon-medium\n",
+                        encoding="utf-8")
+        wt = self.root / "repo-t"
+        wt.mkdir()
+        denied_run = {"timeout": False, "returncode": 0, "stderr": "", "response": "denied",
+                      "data": {"denied_actions": ["cmd"]}, "seconds": 2, "tokens": 10}
+        ok_run = {"timeout": False, "returncode": 0, "stderr": "", "response": "done",
+                  "data": {}, "seconds": 5, "tokens": 100}
+
+        def fake_git(args, cwd):
+            if args[:2] == ["rev-parse", "--show-toplevel"]:
+                return str(self.root / "repo")
+            if args[:2] == ["rev-parse", "--git-common-dir"]:
+                return str(self.root / "repo" / ".git")
+            if args[:2] == ["rev-list", "--count"]:
+                # 0 commits after host denial, 1 commit after container commit_all
+                return "1" if container.HOST_AUTO_STATE.is_file() else "0"
+            return ""
+
+        args = mock.Mock(plan=str(plan), base="master", dry_run=False, target=None)
+        routed = {"size": "M", "target": self.CONTAINER_CFG["routes"]["M"][0], "reasons": ["ok"]}
+        with mock.patch.object(pipeline, "git", side_effect=fake_git),                 mock.patch.object(pipeline, "doctor", return_value=([], [])),                 mock.patch.object(pipeline, "route_plan", return_value=routed),                 mock.patch.object(pipeline, "ensure_plans_excluded"),                 mock.patch.object(pipeline, "add_recalled_learnings"),                 mock.patch.object(pipeline, "add_memory_decisions"),                 mock.patch.object(pipeline.tips, "append_to_plan"),                 mock.patch.object(pipeline, "implementer_argv", return_value=["agy", "--mode", "auto"]),                 mock.patch.object(container, "host_auto_key", return_value="win32-19045|1.5.29"),                 mock.patch.object(container, "docker_status", return_value=None),                 mock.patch.object(container, "commit_all", return_value=1) as commit_all,                 mock.patch.object(container, "stop") as stop,                 mock.patch.object(pipeline, "run_implementer", side_effect=[denied_run, ok_run]) as runner,                 mock.patch.object(pipeline, "run_review", return_value={"verdict": "PASS", "bugs": 0, "files": 1,
+                                                                        "lines": 5, "reviewer": "claude",
+                                                                        "first_confirmed": ""}),                 mock.patch.object(pipeline, "record_learning"):
+            verdict, _ = pipeline.run(args, self.CONTAINER_CFG)
+        self.assertEqual("PASS", verdict)
+        self.assertTrue(container.host_auto_denied())
+        self.assertEqual(2, runner.call_count)
+        self.assertEqual("docker", runner.call_args_list[1].args[1][0])
+        commit_all.assert_called_once()
+        stop.assert_called_once_with("mr-agy-t-0")
+
+    def test_docker_unavailable_falls_back_to_claude_unscored(self):
+        plan = self.root / "repo" / ".plans" / "t.md"
+        plan.parent.mkdir(parents=True)
+        plan.write_text("# t\n\n## Effort\n- Size: M\n\n## Routing\n- Routed size: M\n- CLI: agy\n- Model: gemini-4-carbon-medium\n",
+                        encoding="utf-8")
+        (self.root / "repo-t").mkdir()
+        ok_claude = {"timeout": False, "returncode": 0, "stderr": "", "response": "done",
+                     "data": {}, "seconds": 5, "tokens": 100}
+
+        def fake_git(args, cwd):
+            if args[:2] == ["rev-parse", "--show-toplevel"]:
+                return str(self.root / "repo")
+            if args[:2] == ["rev-list", "--count"]:
+                return "1"
+            return ""
+
+        args = mock.Mock(plan=str(plan), base="master", dry_run=False, target=None)
+        routed = {"size": "M", "target": self.CONTAINER_CFG["routes"]["M"][0], "reasons": ["ok"]}
+        with mock.patch.object(container, "host_auto_key", return_value="win32-19045|1.5.29"):
+            container.remember_host_auto_denied()
+            with mock.patch.object(pipeline, "git", side_effect=fake_git),                     mock.patch.object(pipeline, "doctor", return_value=([], [])),                     mock.patch.object(pipeline, "route_plan", return_value=routed),                     mock.patch.object(pipeline, "ensure_plans_excluded"),                     mock.patch.object(pipeline, "add_recalled_learnings"),                     mock.patch.object(pipeline, "add_memory_decisions"),                     mock.patch.object(pipeline.tips, "append_to_plan"),                     mock.patch.object(container, "docker_status", return_value="Docker Desktop is not running"),                     mock.patch.object(pipeline, "implementer_argv", return_value=["claude", "-p"]),                     mock.patch.object(pipeline, "run_implementer", return_value=ok_claude) as runner,                     mock.patch.object(pipeline, "record_score") as score_fn,                     mock.patch.object(pipeline, "run_review", return_value={"verdict": "PASS", "bugs": 0, "files": 1,
+                                                                            "lines": 5, "reviewer": "agy",
+                                                                            "first_confirmed": ""}),                     mock.patch.object(pipeline, "record_learning"):
+                verdict, _ = pipeline.run(args, self.CONTAINER_CFG)
+        self.assertEqual("PASS", verdict)
+        score_fn.assert_not_called()
+        self.assertEqual(["claude", "-p"], runner.call_args.args[1])
+
+    def test_stop_runs_after_timeout_and_after_exception(self):
+        target = {"cli": "agy", "model": "gemini-4-carbon-medium"}
+        with mock.patch.object(container, "docker_status", return_value=None),                 mock.patch.object(container, "stop") as stop_timeout,                 mock.patch.object(container, "commit_all") as commit_timeout,                 mock.patch.object(pipeline, "run_implementer", return_value={"timeout": True}):
+            run, err = pipeline.run_agy_container(self.CONTAINER_CFG, target, self.root, "task", 0, "p", "implementer", "m")
+        self.assertTrue(run["timeout"])
+        self.assertIsNone(err)
+        stop_timeout.assert_called_once_with("mr-agy-task-0")
+        commit_timeout.assert_not_called()
+
+        with mock.patch.object(container, "docker_status", return_value=None),                 mock.patch.object(container, "stop") as stop_err,                 mock.patch.object(pipeline, "run_implementer", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                pipeline.run_agy_container(self.CONTAINER_CFG, target, self.root, "task", 1, "p", "fix round 1", "m")
+        stop_err.assert_called_once_with("mr-agy-task-1")
+
+    def test_commit_all_returns_zero_when_clean_and_one_when_dirty(self):
+        repo = self.root / "gitrepo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"],
+                       cwd=repo, check=True)
+        self.assertEqual(0, container.commit_all(repo, "nothing"))
+        (repo / "hello.txt").write_text("hi" + chr(10), encoding="utf-8")
+        with mock.patch.object(subprocess, "run", wraps=subprocess.run):
+            subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@t"], cwd=repo, check=True)
+        self.assertEqual(1, container.commit_all(repo, "added hello"))
+        self.assertEqual(0, container.commit_all(repo, "clean again"))
+
+    def test_fix_round_with_agy_uses_container_when_remembered_and_claude_unchanged(self):
+        plan = self.root / ".plans" / "feat.md"
+        plan.parent.mkdir()
+        plan.write_text("# feat" + chr(10), encoding="utf-8")
+        ok_run = {"timeout": False, "returncode": 0, "stderr": "", "response": "fixed", "data": {}, "seconds": 3, "tokens": 20}
+        with mock.patch.object(container, "host_auto_key", return_value="win32-19045|1.5.29"):
+            container.remember_host_auto_denied()
+            with mock.patch.object(pipeline, "git", side_effect=["abc", "1"]),                     mock.patch.object(container, "docker_status", return_value=None),                     mock.patch.object(container, "commit_all", return_value=1) as commit_all,                     mock.patch.object(container, "stop") as stop,                     mock.patch.object(pipeline, "run_implementer", return_value=ok_run) as runner,                     mock.patch.object(pipeline, "run_review", return_value={"verdict": "PASS"}):
+                res = pipeline.fix_round(self.CONTAINER_CFG, self.root, plan,
+                                         {"cli": "agy", "model": "gemini-4-carbon-medium"}, 1, "master")
+        self.assertEqual({"verdict": "PASS"}, res)
+        self.assertEqual("docker", runner.call_args.args[1][0])
+        commit_all.assert_called_once_with(self.root, "feat: fix round 1 by agy/gemini-4-carbon-medium (container)")
+        stop.assert_called_once_with("mr-agy-feat-1")
+
+        # Claude path is untouched
+        with mock.patch.object(pipeline, "git", side_effect=["abc", "1"]),                 mock.patch.object(container, "docker_status") as dstatus,                 mock.patch.object(pipeline, "implementer_argv", return_value=["claude", "-p", "fix"]),                 mock.patch.object(pipeline, "run_implementer", return_value=ok_run) as crunner,                 mock.patch.object(pipeline, "run_review", return_value={"verdict": "PASS"}):
+            cres = pipeline.fix_round(self.CONTAINER_CFG, self.root, plan,
+                                      {"cli": "claude", "model": "claude-sonnet-5-5"}, 1, "master")
+        self.assertEqual({"verdict": "PASS"}, cres)
+        dstatus.assert_not_called()
+        self.assertEqual(["claude", "-p", "fix"], crunner.call_args.args[1])
+
+    def test_doctor_warns_when_container_unavailable(self):
+        with mock.patch.object(route.shutil, "which", return_value="agy"),                 mock.patch.object(route, "quota_remaining", return_value={"Gemini Models": 80}),                 mock.patch.object(container, "docker_status", return_value="image model-router-agy:latest not found"):
+            warnings = route.check_agy(self.CONTAINER_CFG)
+        self.assertEqual(1, len(warnings))
+        self.assertIn("agy container unavailable:", warnings[0])
 
 if __name__ == "__main__":
     unittest.main()
