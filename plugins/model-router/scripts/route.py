@@ -572,7 +572,10 @@ def cmd_record(args, cfg):
 
 def cmd_commands(args, cfg):
     import repo_commands
-    repo = Path(args.repo or ".").resolve()
+    folder = Path(args.repo or ".").resolve()
+    # Detect at the repository root, as quick.py and review.py do, even when run from a subfolder
+    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, cwd=folder)
+    repo = Path(top.stdout.strip()) if top.returncode == 0 and top.stdout.strip() else folder
     name = repo_name(repo / "x") or repo.name
     if args.set_build or args.set_test:
         repo_commands.remember(name, "build", args.set_build)
