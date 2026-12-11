@@ -46,8 +46,8 @@ improves over time. A dashboard app shows where your quota goes and which model 
 - Python 3.10+ and git
 - Optional: Docker (dashboard), .NET 10 SDK and Node 24 (dashboard development)
 
-The plan format comes from a `handoff-plan` skill (plan with Goal, Base, Files, Reuse, Steps, Effort, Done checklist).
-Any plan file with a `## Effort` block and a Done checklist works. Add `- Build: <command>` to the Effort block so the
+Plans come from the bundled `handoff-plan` skill (Goal, Base, Files, Reuse, Steps, Decisions, Effort, Done checklist):
+ask Claude to "plan it" and approve the plan to start the pipeline. Any plan file with a `## Effort` block and a Done checklist works. Add `- Build: <command>` to the Effort block so the
 build gate knows what to run (otherwise the first backticked build command in the plan is used).
 
 ## Install
@@ -58,7 +58,8 @@ claude plugin marketplace add ./claude-model-router
 claude plugin install model-router@softec-local
 ```
 
-Restart Claude Code. On first run the router copies `routing.json` to
+Restart Claude Code. Both skills, `handoff-plan` and `route-task`, come with the plugin; nothing else needs creating.
+On first run the router copies `routing.json` to
 `~/.claude/plugins/data/model-router/`, where your config and scores live (outside the plugin cache, so updates
 keep them).
 
@@ -174,8 +175,9 @@ See [dashboard/README.md](dashboard/README.md) for local development.
 plugins/model-router/
   .claude-plugin/plugin.json
   routing.json                       default config
-  scripts/route.py | review.py | pipeline.py
-  skills/route-task/SKILL.md
+  scripts/route.py | review.py | pipeline.py | quick.py
+  skills/handoff-plan/SKILL.md       writes .plans/<task>.md
+  skills/route-task/SKILL.md         routes, runs and reviews it
 dashboard/
   backend/                           ASP.NET Core minimal API + Dockerfile
   frontend/                          Angular app + nginx Dockerfile
@@ -183,6 +185,12 @@ dashboard/
 ```
 
 ## Limitations
+
+- Optional: a learnings loop at `~/.claude/hooks/learn.py` (recall/add per repo). Without it the pipeline and
+  `handoff-plan` skip learnings; `route.py doctor` warns about it.
+- Headless agy may deny commands it cannot prompt for. If an agy run ends as a "permission denied" setup failure
+  (not scored; the pipeline retries on the Claude fallback), add an allow rule for commands under
+  `permissions.allow` in agy's `settings.json`, as agy's own error message describes.
 
 - Headless implementers need permission to edit, build and commit. `agy --mode auto` is not available on every
   account (agy then falls back to its default mode); adjust `headless` in `routing.json` if runs cannot write.

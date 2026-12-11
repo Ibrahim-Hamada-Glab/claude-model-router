@@ -7,7 +7,7 @@ description: Use when the user says "route TASK", "run TASK", "pipeline TASK", "
 
 Scripts: `R="${CLAUDE_PLUGIN_ROOT}/scripts"`. Config: `~/.claude/plugins/data/model-router/routing.json` (overrides the plugin defaults key by key).
 
-1. Find `<repo>/.plans/<task-slug>.md`. It must have a `## Effort` block (written by `handoff-plan`):
+1. Find `<repo>/.plans/<task-slug>.md`. It must have a `## Effort` block (written by this plugin's `handoff-plan` skill):
    `- Size: S|M|L|XL`, `- Risk: low|medium|high`, `- Files: N`, `- Work: boilerplate|feature|refactor|bugfix`, `- Tags: a,b`, `- Build: <command>`, `- Reason: ...`.
    If missing, fill it from the plan using the rubric below, show it to the user, and wait for approval.
 2. Pick the mode (never ask: plan approval or "run" means pipeline, "route" means manual):
@@ -29,7 +29,7 @@ Scripts: `R="${CLAUDE_PLUGIN_ROOT}/scripts"`. Config: `~/.claude/plugins/data/mo
    size+work+tag, then size+work, then size) wins; with no scores yet, the first in config order. If the winner scores
    below 0.6, an unscored model of that size is tried first, else the task moves up one size. `--target <cli>:<model>` (route.py route / pipeline.py) skips all of this:
    the run is scored with route kind `forced`, shown in stats, but never used to pick or skip a model; pipeline uses no fallback.
-5. Review ("review <task>", or after a manual run; `review-plan` delegates here):
+5. Review ("review <task>", or after a manual run):
    a. `review.py` runs the plan's `- Build:` command first (or the first backticked build command in the plan). A failed build
       is a fix round (BUILD_FAIL, no review tokens spent): fix it, then review again with the next round.
    b. In the background: `python "$R/review.py" "<plan>" --base <Base ref> --round <fix rounds done, 0 first>`.
