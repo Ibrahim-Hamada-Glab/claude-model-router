@@ -14,7 +14,8 @@
   "pipeline": {
     "branchPrefix": "ai/",
     "timeoutSeconds": 3600,
-    "prompt": "Implement {plan} exactly. Build before every commit. Commit your work on the current branch; do not push."
+    "prompt": "Implement {plan} exactly. Build before every commit. Commit your work on the current branch; do not push.",
+    "fixPrompt": "The independent review of {plan} failed. Fix every item under Confirmed and every NOT MET checklist item in {report}; change nothing else. Build before every commit. Commit your work on the current branch; do not push."
   },
   "reviewers": {
     "claude": { "model": "opus" },

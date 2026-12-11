@@ -15,7 +15,7 @@ Scripts: `R="${CLAUDE_PLUGIN_ROOT}/scripts"`. Config: `~/.claude/plugins/data/mo
      `python "$R/pipeline.py" "<plan>" --base <plan's Base ref>`.
      It runs pre-flight checks first (`route.py doctor`: claude signed in and usable, base ref, free worktree/branch;
      agy problems only warn), then routes, creates worktree `../<repo>-<task>` on branch `ai/<task>`, runs the model headless there
-     (agy `--mode auto` / claude `--permission-mode auto`), appends confirmed past learnings (the bundled `scripts/learn.py recall`) and matching Claude memory decisions (project/feedback memories sharing a word with the repo name or tags, not already cited in the plan, max 1500 chars) to the worktree plan, records time + tokens, then runs the independent review, scores it and adds a learning record.
+     (agy `--mode auto` / claude `--permission-mode auto`), appends confirmed past learnings (the bundled `scripts/learn.py recall`) and matching Claude memory decisions (project/feedback memories sharing a word with the repo name or tags, not already cited in the plan, max 1500 chars) to the worktree plan, records time + tokens, then runs the independent review, scores it and adds a learning record. If the review fails, the pipeline runs up to 2 fix rounds itself (round 1 by the same model, round 2 escalated one size up unless the target was forced or is already XL), re-reviewing after each, before reporting.
      Several plans can run in parallel (one worktree each). When done, relay the verdict in <=10 lines and say where the branch is.
      Merging stays with the user (follow your worktree rules, if any).
    - **Manual ("route <task>")**: `python "$R/route.py" route "<plan>"`, then tell the user the routed model and the interactive command. Do not run it.
@@ -38,7 +38,7 @@ Scripts: `R="${CLAUDE_PLUGIN_ROOT}/scripts"`. Config: `~/.claude/plugins/data/mo
       that tries to disprove each finding. Report: `.plans/<task>.review.md`.
    c. Relay only the verified result (scope flags, Checklist NOT MET, Confirmed findings), <=10 lines. Do not re-review it yourself.
    d. The script records the score itself on PASS, or on FAIL at round 2. Do not call `record` by hand.
-   e. FAIL before round 2: fix the confirmed items (or re-route with `route.py route "<plan>" --escalate`), then repeat b with the next round.
+   e. Manual flow, for runs outside the pipeline (the pipeline does its own fix rounds). FAIL before round 2: fix the confirmed items (or re-route with `route.py route "<plan>" --escalate`), then repeat b with the next round.
    f. Setup failures (sign-in, quota, permission denials, missing CLI) are never scored: the pipeline resets the worktree and
       retries once on the size's fallback target. If both fail, nothing is scored; tell the user what to fix.
 6. Pre-flight only: `python "$R/route.py" doctor --repo <repo> --base <ref> [--task <task>]`.
