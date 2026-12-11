@@ -26,7 +26,7 @@ improves over time. A dashboard app shows where your quota goes and which model 
                                2. worktree  ../<repo>-<task> on branch ai/<task>, plan + confirmed learnings + matching memory decisions copied in
                                3. implement routed model runs headless (agy or claude) and commits;
                                             sign-in/quota/permission failures are not scored: retry on the fallback
-                               4. review    build gate -> scope check -> reviewer from the OTHER model family -> verifier
+                               4. review    build gate -> test gate -> scope check -> reviewer from the OTHER model family -> verifier
                                5. score     result, fix rounds, confirmed bugs, time, tokens -> scores.jsonl
                                6. fix       on FAIL: up to 2 rounds (same model, then one size up), each re-reviewed
  you: merge the branch (manual "fix" / "escalate" only after the 2 automatic rounds)
@@ -35,7 +35,7 @@ improves over time. A dashboard app shows where your quota goes and which model 
 | Piece | What it does |
 |---|---|
 | `route.py` | Picks the implementer, writes a `## Routing` section into the plan, records scores, prints stats, writes a quick HTML report, runs `doctor` pre-flight checks |
-| `review.py` | Build gate, free scope check, independent first-pass review, verifier pass, automatic scoring |
+| `review.py` | Build gate, test gate, free scope check, independent first-pass review, verifier pass, automatic scoring |
 | `tips.py` | Distills confirmed review findings into per-model, per-repo tips (`tips.jsonl`) added to later plans |
 | `pipeline.py` | Hands-off run: route, worktree, headless implementer, review, score, learning record |
 | `route-task` skill | Tells Claude when and how to run the scripts (`run`, `route`, `review`, `router stats`) |
@@ -128,6 +128,8 @@ Default routes:
 
 - **Build gate** (free): the plan's build command runs first. A failed build is a fix round (`BUILD_FAIL`) and no
   review tokens are spent.
+- **Test gate** (free): after the build passes, the plan's `- Test:` command (else the repo's remembered one) runs the
+  full suite. A failure is a fix round (`TEST_FAIL`) and no review tokens are spent.
 - **Scope check** (free): files changed outside the plan's Files list are flagged.
 - **First pass**: a fresh headless reviewer with no conversation context, from the other model family than the
   implementer (Gemini in read-only `agy --mode plan` for Claude-written code, Claude Opus for Gemini-written code).

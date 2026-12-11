@@ -12,11 +12,12 @@
     "claude": ["claude", "-p", "--model", "{model}", "--permission-mode", "auto", "--output-format", "json", "{prompt}"]
   },
   "notify": { "enabled": true },
+  "gates": { "testTimeoutSeconds": 1800 },
   "pipeline": {
     "branchPrefix": "ai/",
     "timeoutSeconds": 3600,
     "prompt": "Implement {plan} exactly. Build before every commit. Commit your work on the current branch; do not push.",
-    "fixPrompt": "The independent review of {plan} failed. Fix every item under Confirmed and every NOT MET checklist item in {report}; change nothing else. Build before every commit. Commit your work on the current branch; do not push."
+    "fixPrompt": "The independent review of {plan} failed. Read {report}: fix the failing build or tests it shows, or every item under Confirmed and every NOT MET checklist item; change nothing else. Build before every commit. Commit your work on the current branch; do not push."
   },
   "reviewers": {
     "claude": { "model": "opus" },

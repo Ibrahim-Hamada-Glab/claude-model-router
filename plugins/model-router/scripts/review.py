@@ -180,26 +180,25 @@ def first_pass(prompt, repo, plan, info, cfg):
     return run_claude(prompt, repo, claude_model), f"claude / {claude_model}"
 
 
-def run_build(command, repo):
-    """(passed, output tail). Runs the plan's build command in the repo/worktree."""
+def run_build(command, repo, timeout=BUILD_TIMEOUT_SECONDS):
+    """(passed, output tail). Runs a build or test command in the repo/worktree."""
     try:
         result = subprocess.run(command, shell=True, capture_output=True, text=True, encoding="utf-8",
-                                errors="replace", timeout=BUILD_TIMEOUT_SECONDS, cwd=repo)
+                                errors="replace", timeout=timeout, cwd=repo)
     except subprocess.TimeoutExpired:
-        return False, f"build timed out after {BUILD_TIMEOUT_SECONDS}s"
+        return False, f"`{command}` timed out after {timeout}s"
     return result.returncode == 0, (result.stdout + result.stderr)[-BUILD_OUTPUT_CHARS:]
 
 
-def original_plan_build(plan, repo):
-    """(True, build) when the plan is a pipeline worktree copy with a main-repo original: build is that original's
-    command (None when it names none), so an implementer editing its own (git-ignored) plan copy, or text the
-    pipeline appended to it, cannot change what the build gate runs or what gets remembered.
-    (False, None) when the plan is itself the original."""
+def original_plan_info(plan, repo):
+    """plan_info of the main-repo original when the plan is a pipeline worktree copy, so an implementer editing its
+    own (git-ignored) plan copy, or text the pipeline appended to it, cannot change what the build and test gates
+    run or what gets remembered. None when the plan is itself the original."""
     common = Path(git(["rev-parse", "--path-format=absolute", "--git-common-dir"], repo).strip())
     original = common.parent / ".plans" / plan.name
     if original.resolve() == plan.resolve() or not original.is_file():
-        return False, None
-    return True, plan_info(original.read_text(encoding="utf-8-sig"))["build"]
+        return None
+    return plan_info(original.read_text(encoding="utf-8-sig"))
 
 
 def build_gate(plan, info, repo, base, round_number, cfg, name):
@@ -227,6 +226,32 @@ def build_gate(plan, info, repo, base, round_number, cfg, name):
             "first_confirmed": f"build failed: {info['build']}"}
 
 
+def test_gate(plan, info, repo, base, round_number, cfg, name):
+    """None when the tests pass (or no test command is known); otherwise a TEST_FAIL result.
+    Runs after a passing build; a failure is a fix round, scored only when no rounds are left."""
+    command = info["test"] or repo_commands.get(name, repo)["test"]
+    if not command:
+        print("warning: no test command; test gate skipped", file=sys.stderr)
+        return None
+    passed, output = run_build(command, repo, cfg["gates"]["testTimeoutSeconds"])
+    print(f"tests ({command}): {'passed' if passed else 'FAILED'}")
+    if passed:
+        repo_commands.remember(name, "test", command)
+        return None
+    files, lines = diff_size(base, repo)
+    plan.with_name(plan.stem + ".review.md").write_text(
+        f"# Review of {plan.name} (round {round_number})\n\nTests failed: `{command}`\n\n"
+        f"```\n{output}\n```\n", encoding="utf-8", newline="")
+    print(output)
+    if round_number >= MAX_FIX_ROUNDS and info["model"]:
+        print(record_score(plan, "fail", round_number, 0, cfg, files, lines,
+                           {"reviewer": "test", "checklist_not_met": 1}))
+    else:
+        print(f"TEST_FAIL on round {round_number}: fix the failing tests, then review again with --round {round_number + 1}")
+    return {"verdict": "TEST_FAIL", "bugs": 0, "files": files, "lines": lines, "reviewer": "test",
+            "first_confirmed": f"tests failed: {command}"}
+
+
 # ---------- main flow ----------
 
 def run_review(plan, base, round_number):
@@ -240,9 +265,9 @@ def run_review(plan, base, round_number):
     diff = git(["diff", "--stat", "--patch", f"{base}...HEAD", "--", ".", ":(exclude).plans"], repo)
     if not diff.strip():
         sys.exit(f"no changes between {base} and HEAD")
-    has_original, original_build = original_plan_build(plan, repo)
-    if has_original:
-        info["build"] = original_build
+    original = original_plan_info(plan, repo)
+    if original:
+        info["build"], info["test"] = original["build"], original["test"]
     name = repo_name(plan) or repo.name
     if not info["build"]:
         info["build"] = repo_commands.get(name, repo)["build"]
@@ -251,6 +276,9 @@ def run_review(plan, base, round_number):
     build_failure = build_gate(plan, info, repo, base, round_number, cfg, name)
     if build_failure:
         return build_failure
+    test_failure = test_gate(plan, info, repo, base, round_number, cfg, name)
+    if test_failure:
+        return test_failure
     if len(diff) > MAX_DIFF_CHARS:
         diff = diff[:MAX_DIFF_CHARS] + "\n(diff truncated; files past the limit were not reviewed)"
 

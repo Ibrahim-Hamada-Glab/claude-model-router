@@ -505,7 +505,7 @@ def run(args, cfg):
 
     review = run_review(worktree_plan, args.base, 0)
     round_number, escalated = 0, False
-    while review["verdict"] in ("FAIL", "BUILD_FAIL") and round_number < MAX_FIX_ROUNDS:
+    while review["verdict"] in ("FAIL", "BUILD_FAIL", "TEST_FAIL") and round_number < MAX_FIX_ROUNDS:
         round_number += 1
         last_round = round_number == MAX_FIX_ROUNDS
         round_target = escalated_target(cfg, worktree_plan, target, forced) if last_round else target

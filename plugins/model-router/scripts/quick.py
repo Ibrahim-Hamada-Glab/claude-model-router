@@ -84,7 +84,7 @@ def detect_tags(repo):
     return sorted(tags)[:MAX_TAGS]
 
 
-def plan_text(task, slug, base, size, risk, work, tags, build, done):
+def plan_text(task, slug, base, size, risk, work, tags, build, done, test=None):
     effort = [
         f"- Size: {size}",
         f"- Risk: {risk}",
@@ -95,6 +95,8 @@ def plan_text(task, slug, base, size, risk, work, tags, build, done):
         effort.append(f"- Tags: {', '.join(tags)}")
     if build is not None:
         effort.append(f"- Build: {build}")
+    if test:
+        effort.append(f"- Test: {test}")
     effort.append("- Reason: quick task, size from --size or default S")
     items = list(done) if done else [task]
     if build is not None:
@@ -163,13 +165,14 @@ def main():
     work = guess_work(task)
     tags = ([t.strip().lower() for t in args.tags.split(",") if t.strip()]
             if args.tags is not None else detect_tags(repo))
-    build = (args.build.strip() or None) if args.build is not None else repo_commands.get(
-        repo_name(repo / "x") or repo.name, repo)["build"]
+    commands = ({"build": args.build.strip() or None, "test": None} if args.build is not None
+                else repo_commands.get(repo_name(repo / "x") or repo.name, repo))
+    build = commands["build"]
 
     ensure_plans_excluded(repo)
     plan = repo / ".plans" / f"{slug}.md"
     plan.parent.mkdir(parents=True, exist_ok=True)
-    plan.write_text(plan_text(task, slug, base, args.size, risk, work, tags, build, args.done),
+    plan.write_text(plan_text(task, slug, base, args.size, risk, work, tags, build, args.done, commands["test"]),
                     encoding="utf-8", newline="")
     print(plan, flush=True)
 
