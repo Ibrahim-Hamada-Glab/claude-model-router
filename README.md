@@ -29,7 +29,7 @@ improves over time. A dashboard app shows where your quota goes and which model 
                                4. review    build gate -> scope check -> reviewer from the OTHER model family -> verifier
                                5. score     result, fix rounds, confirmed bugs, time, tokens -> scores.jsonl
                                6. fix       on FAIL: up to 2 rounds (same model, then one size up), each re-reviewed
- you: merge the branch (manual "fix" / "escalate" only after the 2 automatic rounds)
+ you: optionally "pr <task>" for a draft PR, or merge the branch (manual "fix" / "escalate" only after the 2 automatic rounds)
 ```
 
 | Piece | What it does |
@@ -38,6 +38,7 @@ improves over time. A dashboard app shows where your quota goes and which model 
 | `review.py` | Build gate, free scope check, independent first-pass review, verifier pass, automatic scoring |
 | `tips.py` | Distills confirmed review findings into per-model, per-repo tips (`tips.jsonl`) added to later plans |
 | `pipeline.py` | Hands-off run: route, worktree, headless implementer, review, score, learning record |
+| `pr.py` | Pushes a pipeline branch and opens a draft GitHub PR (plan goal, review report, commit review) via `gh` |
 | `route-task` skill | Tells Claude when and how to run the scripts (`run`, `route`, `review`, `router stats`) |
 | `dashboard/` | .NET 10 API + Angular 22 app (Docker) with usage insights |
 
@@ -81,6 +82,7 @@ In a Claude Code session inside a git repo:
 | `plan it: <task>` | Claude writes `.plans/<task>.md` and stops for approval |
 | `approved` / `run <task>` | Full pipeline in the background; you get PASS/FAIL and the branch name |
 | `quick <task text>` | One-line task: writes `.plans/quick-<slug>.md` and runs the full pipeline (size S/M only) |
+| `pr <task>` | Push the branch and open a draft PR (GitHub only, needs `gh auth login`) |
 | `route <task>` | Only picks the model and prints the interactive command for you to run |
 | `review <task>` | Independent review of the current branch against the plan |
 | `fix them` / `escalate` | Another fix round, or re-route one size up |
@@ -94,6 +96,7 @@ Scripts can also be run directly:
 
 ```powershell
 python plugins/model-router/scripts/pipeline.py .plans/<task>.md --base main [--dry-run]
+python plugins/model-router/scripts/pr.py .plans/<task>.md --base main [--dry-run]
 python plugins/model-router/scripts/quick.py "<task>" [--size M] [--done "..."] [--dry-run]
 python plugins/model-router/scripts/route.py route .plans/<task>.md
 python plugins/model-router/scripts/review.py .plans/<task>.md --base main --round 0
@@ -192,7 +195,7 @@ Open http://localhost:8086. See [learnings-dashboard/README.md](learnings-dashbo
 plugins/model-router/
   .claude-plugin/plugin.json
   routing.json                       default config
-  scripts/route.py | review.py | pipeline.py | quick.py | learn.py
+  scripts/route.py | review.py | pipeline.py | pr.py | quick.py | learn.py
   skills/handoff-plan/SKILL.md       writes .plans/<task>.md
   skills/route-task/SKILL.md         routes, runs and reviews it
 learnings-dashboard/                 .NET API + Angular app (Docker) for per-repo learnings
