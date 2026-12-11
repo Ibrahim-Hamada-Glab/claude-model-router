@@ -14,8 +14,8 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from review import git  # noqa: E402
-from route import field_line, load_config, plan_info, section  # noqa: E402
+from review import VERDICT_RE, git  # noqa: E402
+from route import load_config, load_scores, plan_info, section  # noqa: E402
 
 TITLE_MAX = 72
 BODY_MAX = 60000
@@ -23,6 +23,9 @@ SHA_LENGTH = 7
 REVIEWS_DIR = Path.home() / ".claude" / "reviews"
 GITHUB_REMOTE_RE = re.compile(r"^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)")
 NO_REVIEW = "No review report found."
+# review.py writes the verified review, then the first-pass review inside <details>...</details>
+DETAILS_OPEN = "<details>"
+DETAILS_CLOSE = "</details>"
 
 
 def locate(plan, cfg):
@@ -77,20 +80,24 @@ def review_summary(report):
     """Verdict line plus the Checklist and Confirmed sections of the router's review report."""
     if not report:
         return NO_REVIEW
+    verified, _, first_pass = report.partition(DETAILS_OPEN)
+    first_pass = first_pass.split(DETAILS_CLOSE, 1)[0]
     parts = []
-    verdict = re.search(r"^.*VERDICT:.*$", report, re.M | re.I)
+    verdict = VERDICT_RE.search(verified)
     if verdict:
         parts.append(verdict.group(0).strip())
-    for header in ("## Checklist", "## Confirmed"):
-        body = section(report, header)
+    # Confirmed only from the verified part; the Checklist lives in the first-pass review when the verifier omits it
+    for header, sources in (("## Checklist", (verified, first_pass)), ("## Confirmed", (verified,))):
+        body = next((b for b in (section(text, header) for text in sources) if b is not None), None)
         if body is not None:
-            parts.append(f"{header}\n{body.strip()}")
+            lines = [line for line in body.strip().splitlines() if not VERDICT_RE.search(line)]
+            parts.append(f"{header}\n" + "\n".join(lines).strip())
     return "\n\n".join(parts) if parts else NO_REVIEW
 
 
 def routing_lines(info, score):
     lines = [f"- CLI: {info['cli']}", f"- Model: {info['model']}", f"- Routed size: {info['routed_size']}"]
-    if score:
+    if score is not None:
         lines.append(f"- Score: {score}")
     return "\n".join(lines)
 
@@ -106,6 +113,12 @@ def pr_body(plan_text, review_report, commit_review_text, info, sha7="", score=N
     return "\n\n".join(parts)[:BODY_MAX]
 
 
+def latest_score(task, model):
+    """Score of the latest scores.jsonl record for this task and model, or None."""
+    records = [r for r in load_scores() if r.get("plan") == task and r.get("model") == model]
+    return records[-1].get("score") if records else None
+
+
 def existing_pr_url(worktree, branch):
     result = subprocess.run(["gh", "pr", "view", branch, "--json", "url", "--jq", ".url"], capture_output=True,
                             text=True, encoding="utf-8", cwd=worktree)
@@ -113,6 +126,9 @@ def existing_pr_url(worktree, branch):
 
 
 def main():
+    # Review text from models (arrows, quotes) must not crash a cp1252 Windows console
+    if hasattr(sys.stdout, "reconfigure"):  # a redirected stdout (tests, wrappers) may not support it
+        sys.stdout.reconfigure(errors="replace")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("plan")
     parser.add_argument("--base", required=True, help="branch the PR targets (the plan's Base)")
@@ -130,7 +146,7 @@ def main():
     report = report_file.read_text(encoding="utf-8-sig") if report_file.is_file() else None
     sha7 = git(["rev-parse", "HEAD"], worktree).strip()[:SHA_LENGTH]
     info = plan_info(plan_text)
-    score = field_line(section(plan_text, "## Routing"), "Score")
+    score = latest_score(plan_file.stem, info["model"])
     title = pr_title(plan_text, plan_file.stem)
     body = pr_body(plan_text, report, commit_review(worktree), info, sha7, score)
 
