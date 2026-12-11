@@ -538,10 +538,7 @@ def check_git(cfg, repo, base, task):
 def doctor(cfg, repo=None, base=None, task=None, live=True):
     """(errors, warnings) for a pipeline run. Errors must block it; warnings only change routing."""
     errors = check_claude(live) + check_git(cfg, repo, base, task)
-    warnings = check_agy(cfg)
-    if not (Path.home() / ".claude" / "hooks" / "learn.py").exists():
-        warnings.append("learn.py not found: learnings are not recalled or recorded")
-    return errors, warnings
+    return errors, check_agy(cfg)
 
 
 def plugin_version():

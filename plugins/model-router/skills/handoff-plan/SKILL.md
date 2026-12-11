@@ -12,7 +12,7 @@ description: Use when a task spans more than ~2 files and will be implemented by
    - **Base**: branch/commit the work starts from, and the branch name to create.
    - **Files**: each file to create/modify, with what changes (method names, signatures, fields).
    - **Reuse**: existing helpers/patterns to use, with file paths. Say what NOT to create.
-   - **Steps**: ordered, small, each one buildable. If `~/.claude/hooks/learn.py` exists (optional learnings loop), step 1 is `python ~/.claude/hooks/learn.py recall "<repo>" --tags <2-4 task tags>` and the last step before committing is `learn.py add` (or `skip`) for this task; otherwise leave both out.
+   - **Steps**: ordered, small, each one buildable. Step 1 is always `python "<L>" recall "<repo>" --tags <2-4 task tags>`; the last step before committing is `python "<L>" add ...` (or `skip`) for this task. `<L>` is the absolute path of this plugin's `scripts/learn.py` (`${CLAUDE_PLUGIN_ROOT}/scripts/learn.py`, resolved), because the implementer runs outside the plugin.
    - **Edge cases**: inputs and expected behavior.
    - **Out of scope**: what must not be touched.
    - **Decisions**: decisions already taken with the user that the implementer must follow (from memory and this conversation), one line each,

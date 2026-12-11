@@ -1,0 +1,179 @@
+<header>
+  <div>
+    <h1>Learnings dashboard</h1>
+    @if (data.value(); as d) {
+      <p class="muted">Updated {{ d.generatedAt | date: 'medium' }}</p>
+    }
+  </div>
+  <button type="button" (click)="data.reload()">Refresh</button>
+</header>
+
+@if (data.isLoading() && !data.hasValue()) {
+  <p class="muted">Loading…</p>
+} @else if (data.error()) {
+  <p class="error">Could not load learnings. Check the API and the Learnings:Root setting.</p>
+} @else if (data.value(); as d) {
+  @if (d.badLines.length) {
+    <p class="error">Skipped malformed lines: {{ d.badLines.join(', ') }}</p>
+  }
+
+  @if (!d.records.length) {
+    <p class="empty">No learnings yet. Records appear after code-changing tasks in a repo.</p>
+  } @else {
+    <section class="filters">
+      <label>Repo
+        <select (change)="repo.set(select($event.target))">
+          <option value="">All</option>
+          @for (r of repos(); track r) { <option [value]="r">{{ r }}</option> }
+        </select>
+      </label>
+      <label>Task type
+        <select (change)="taskType.set(select($event.target))">
+          <option value="">All</option>
+          @for (t of taskTypes(); track t) { <option [value]="t">{{ t }}</option> }
+        </select>
+      </label>
+      <label>Outcome
+        <select (change)="outcome.set(select($event.target))">
+          <option value="">All</option>
+          @for (o of outcomes; track o) { <option [value]="o">{{ o }}</option> }
+        </select>
+      </label>
+    </section>
+
+    <section class="kpis">
+      <div class="kpi"><span>Records</span><strong>{{ totals().records }}</strong></div>
+      <div class="kpi"><span>Failures</span><strong>{{ totals().failures }}</strong></div>
+      <div class="kpi"><span>Confirmed</span><strong>{{ totals().confirmed }}</strong></div>
+      <div class="kpi" [class.alert]="totals().flagged"><span>Types to fix</span><strong>{{ totals().flagged }}</strong></div>
+      <div class="kpi"><span>Recalls</span><strong>{{ usageTotals().recalls }}</strong></div>
+      <div class="kpi"><span>Hits</span><strong>{{ usageTotals().hits }}</strong></div>
+      <div class="kpi" title="Hits per recall"><span>Hit rate</span><strong>{{ usageTotals().hitRate | percent }}</strong></div>
+    </section>
+
+    <section class="card">
+      <h2>Usage by repo <span class="muted">(recalls run in the repo, hits logged there)</span></h2>
+      @if (!repoUsage().length) {
+        <p class="muted">No recalls logged yet.</p>
+      } @else {
+        <table>
+          <thead>
+            <tr><th>Repo</th><th class="num">Recalls</th><th class="num">Hits</th><th>Hit rate</th></tr>
+          </thead>
+          <tbody>
+            @for (u of repoUsage(); track u.repo) {
+              <tr>
+                <td>{{ u.repo }}</td>
+                <td class="num">{{ u.recalls }}</td>
+                <td class="num">{{ u.hits }}</td>
+                <td>{{ (u.recalls ? u.hits / u.recalls : 0) | percent }}</td>
+              </tr>
+            }
+          </tbody>
+        </table>
+      }
+    </section>
+
+    @if (pruneCandidates().length) {
+      <section class="card">
+        <h2>Prune candidates <span class="muted">(recalled 3+ times, never used)</span></h2>
+        <table>
+          <thead>
+            <tr><th>Repo</th><th>Id</th><th class="num">Recalled</th><th>Summary</th></tr>
+          </thead>
+          <tbody>
+            @for (p of pruneCandidates(); track p.r.repo + p.r.record.id) {
+              <tr>
+                <td>{{ p.r.repo }}</td>
+                <td class="nowrap">{{ p.r.record.id }}</td>
+                <td class="num">{{ p.u?.recalled }}</td>
+                <td>{{ p.r.record.summary }}</td>
+              </tr>
+            }
+          </tbody>
+        </table>
+      </section>
+    }
+
+    <section class="card">
+      <h2>Records by repo</h2>
+      <div class="legend">
+        @for (o of outcomes; track o) { <span><i [class]="o"></i>{{ o }}</span> }
+      </div>
+      @for (bar of repoBars(); track bar.repo) {
+        <div class="bar-row">
+          <span class="bar-label" [title]="bar.repo">{{ bar.repo }}</span>
+          <div class="bar">
+            @for (o of outcomes; track o; let i = $index) {
+              @if (bar.counts[o]) {
+                <i [class]="o" [style.width.%]="bar.widths[i]" [title]="o + ': ' + bar.counts[o]"></i>
+              }
+            }
+          </div>
+          <span class="bar-value">{{ bar.total }}</span>
+        </div>
+      }
+    </section>
+
+    <section class="card">
+      <h2>Failure rate by task type <span class="muted">(last 10 per repo and type)</span></h2>
+      <table>
+        <thead>
+          <tr><th>Repo</th><th>Type</th><th class="num">Total</th><th>Recent failures</th><th>Status</th></tr>
+        </thead>
+        <tbody>
+          @for (s of stats(); track s.repo + s.taskType) {
+            <tr>
+              <td>{{ s.repo }}</td>
+              <td>{{ s.taskType }}</td>
+              <td class="num">{{ s.total }}</td>
+              <td>
+                <div class="rate"><i [style.width.%]="s.recentFailureRate * 100"></i></div>
+                {{ s.recentFailureRate | percent }}
+              </td>
+              <td>
+                @if (s.tooFew) {
+                  <span class="tag muted">Too few ({{ s.recent }}/5)</span>
+                } @else if (s.flagged) {
+                  <span class="tag failure">Fix the skill/rule</span>
+                } @else {
+                  <span class="tag success">OK</span>
+                }
+              </td>
+            </tr>
+          }
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>Records</h2>
+      <table>
+        <thead>
+          <tr><th>Date</th><th>Repo</th><th>Type</th><th>Outcome</th><th class="num">Recalled / used</th><th>Summary</th><th>Worked</th><th>Failed</th></tr>
+        </thead>
+        <tbody>
+          @for (r of filtered(); track r.repo + r.record.id) {
+            <tr>
+              <td class="nowrap">{{ r.record.ts | date: 'short' }}</td>
+              <td>{{ r.repo }}</td>
+              <td>{{ r.record.taskType }}</td>
+              <td class="nowrap">
+                <span class="tag" [class]="r.record.outcome">{{ r.record.outcome }}</span>
+                @if (r.record.humanConfirmed) {
+                  <span class="tag confirmed" title="Confirmed by you">✓</span>
+                }
+              </td>
+              <td class="num nowrap" [title]="usage(r.repo, r.record.id)?.lastNote ?? ''">
+                {{ usage(r.repo, r.record.id)?.recalled ?? 0 }} / {{ usage(r.repo, r.record.id)?.used ?? 0 }}
+              </td>
+              <td [title]="r.record.approach">{{ r.record.summary }}</td>
+              <td>{{ r.record.whatWorked }}</td>
+              <td>{{ r.record.whatFailed }}</td>
+            </tr>
+          }
+        </tbody>
+      </table>
+    </section>
+  }
+}

@@ -171,6 +171,19 @@ Open http://localhost:8085. The router data folder is mounted read-only (overrid
 
 See [dashboard/README.md](dashboard/README.md) for local development.
 
+### Learnings dashboard
+
+The pipeline records one learning per run with the bundled `scripts/learn.py` (in each repo's `.learnings/`, kept out
+of git). To browse them across repos:
+
+```powershell
+cd learnings-dashboard
+$env:LEARNINGS_ROOT = "D:\Projects"   # the folder that holds your repos
+docker compose up -d --build
+```
+
+Open http://localhost:8086. See [learnings-dashboard/README.md](learnings-dashboard/README.md).
+
 ## Repository layout
 
 ```
@@ -178,9 +191,10 @@ See [dashboard/README.md](dashboard/README.md) for local development.
 plugins/model-router/
   .claude-plugin/plugin.json
   routing.json                       default config
-  scripts/route.py | review.py | pipeline.py | quick.py
+  scripts/route.py | review.py | pipeline.py | quick.py | learn.py
   skills/handoff-plan/SKILL.md       writes .plans/<task>.md
   skills/route-task/SKILL.md         routes, runs and reviews it
+learnings-dashboard/                 .NET API + Angular app (Docker) for per-repo learnings
 dashboard/
   backend/                           ASP.NET Core minimal API + Dockerfile
   frontend/                          Angular app + nginx Dockerfile
@@ -189,8 +203,8 @@ dashboard/
 
 ## Limitations
 
-- Optional: a learnings loop at `~/.claude/hooks/learn.py` (recall/add per repo). Without it the pipeline and
-  `handoff-plan` skip learnings; `route.py doctor` warns about it.
+- Learnings are recorded and recalled by the bundled `scripts/learn.py`. No Stop hook is installed: to be asked for
+  a learning after every coding turn, add `python "<plugin>/scripts/learn.py" stop-hook` as a Stop hook yourself.
 - Headless agy may deny commands it cannot prompt for. If an agy run ends as a "permission denied" setup failure
   (not scored; the pipeline retries on the Claude fallback), add an allow rule for commands under
   `permissions.allow` in agy's `settings.json`, as agy's own error message describes.
