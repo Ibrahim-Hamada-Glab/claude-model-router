@@ -165,8 +165,10 @@ def main():
     work = guess_work(task)
     tags = ([t.strip().lower() for t in args.tags.split(",") if t.strip()]
             if args.tags is not None else detect_tags(repo))
-    commands = ({"build": args.build.strip() or None, "test": None} if args.build is not None
-                else repo_commands.get(repo_name(repo / "x") or repo.name, repo))
+    commands = repo_commands.get(repo_name(repo / "x") or repo.name, repo)
+    if args.build is not None:
+        # --build overrides only the build; the repo's remembered/detected test command still applies
+        commands["build"] = args.build.strip() or None
     build = commands["build"]
 
     ensure_plans_excluded(repo)
