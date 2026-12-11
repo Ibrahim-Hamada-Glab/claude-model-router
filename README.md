@@ -35,6 +35,7 @@ improves over time. A dashboard app shows where your quota goes and which model 
 |---|---|
 | `route.py` | Picks the implementer, writes a `## Routing` section into the plan, records scores, prints stats, writes a quick HTML report, runs `doctor` pre-flight checks |
 | `review.py` | Build gate, free scope check, independent first-pass review, verifier pass, automatic scoring |
+| `tips.py` | Distills confirmed review findings into per-model, per-repo tips (`tips.jsonl`) added to later plans |
 | `pipeline.py` | Hands-off run: route, worktree, headless implementer, review, score, learning record |
 | `route-task` skill | Tells Claude when and how to run the scripts (`run`, `route`, `review`, `router stats`) |
 | `dashboard/` | .NET 10 API + Angular 22 app (Docker) with usage insights |
@@ -131,6 +132,8 @@ Default routes:
   It checks the Done checklist, missing work, scope drift, ignored reuse and defects, with read-only access to the
   repo and its sibling repos.
 - **Verifier**: a headless Claude tries to disprove each finding against the real code; only confirmed findings count.
+- **Tips**: confirmed findings are distilled (Haiku) into 1-3 general one-line tips that later runs of that model in
+  that repo receive at the end of their plan.
 - **Score** = `1 - 0.25 x fix rounds - 0.1 x confirmed bugs` (fail = 0), recorded on PASS or after the last fix round.
 - **Not scored**: setup failures (sign-in expired, quota, permission denials, CLI missing). The pipeline resets the
   worktree and retries once on the fallback target, so a broken environment never lowers a model's score.

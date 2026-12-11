@@ -21,6 +21,7 @@
     "agy":    { "model": "gemini-4-carbon-high", "pool": "Gemini Models" }
   },
   "quota": { "command": ["agy", "usage"], "minRemainingPct": 25 },
+  "tips": { "model": "haiku", "maxPerReview": 3, "maxPerRun": 8 },
   "scoring": { "minSamples": 3, "escalateBelow": 0.6, "fixRoundPenalty": 0.25, "bugPenalty": 0.1,
                "halfLifeDays": 60, "exploreEvery": 5 },
   "routes": {

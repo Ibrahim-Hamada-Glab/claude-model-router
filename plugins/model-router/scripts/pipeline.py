@@ -22,6 +22,7 @@ import threading
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tips  # noqa: E402
 from review import git, run_review  # noqa: E402
 from route import LEARNINGS_HEADER, claude_env, doctor, load_config, parse_target, plan_info, record_score, route_plan, set_routing_fields  # noqa: E402
 
@@ -395,6 +396,7 @@ def main():
     info = plan_info(worktree_plan.read_text(encoding="utf-8-sig"))
     add_recalled_learnings(repo, worktree_plan, info["tags"])
     add_memory_decisions(repo, worktree_plan, info["tags"])
+    tips.append_to_plan(worktree_plan, repo.name, routed["target"]["model"], cfg["tips"]["maxPerRun"])
     approach = f"route {routed['size']} ({'; '.join(routed['reasons'])})"
     prompt = cfg["pipeline"]["prompt"].format(plan=f".plans/{plan.name}")
     print(f"worktree: {worktree} (branch {branch})")

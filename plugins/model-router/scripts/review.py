@@ -20,7 +20,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from route import claude_env, load_config, plan_info, pool_ok, quota_remaining, record_score, section  # noqa: E402
+from route import claude_env, load_config, plan_info, pool_ok, quota_remaining, record_score, repo_name, section  # noqa: E402
+import tips  # noqa: E402
 
 TIMEOUT_SECONDS = 900
 BUILD_TIMEOUT_SECONDS = 1200
@@ -286,6 +287,10 @@ def run_review(plan, base, round_number):
     else:
         print(f"FAIL on round {round_number}: fix the confirmed items, then review again with --round {round_number + 1}")
     confirmed = (section(verified, "## Confirmed") or "").strip()
+    if confirmed and not confirmed.startswith("None") and info["model"]:
+        learned = tips.distill(confirmed, repo, cfg)
+        saved = tips.save(repo_name(plan) or repo.name, info["model"], plan.stem, learned)
+        print(f"tips saved: {saved}")
     return {"verdict": verdict, "bugs": bugs, "files": files, "lines": lines, "reviewer": reviewer,
             "first_confirmed": "" if confirmed.startswith("None") else confirmed.splitlines()[0] if confirmed else ""}
 
