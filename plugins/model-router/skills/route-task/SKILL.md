@@ -20,6 +20,7 @@ Scripts: `R="${CLAUDE_PLUGIN_ROOT}/scripts"`. Config: `~/.claude/plugins/data/mo
      Merging stays with the user (follow your worktree rules, if any).
      After relaying a PASS (never a FAIL), end with one question: open a draft PR for branch `<branch>`? On yes run `python "$R/pr.py" "<plan>" --base <Base ref>` and relay the PR URL. Never ask for an ADO work item or hours in this flow (GitHub only).
    - **PR ("pr <task>")**: ask the same one question, then run `python "$R/pr.py" "<plan>" --base <Base ref>` (pushes the branch, opens a draft GitHub PR, needs `gh auth login`) and relay the URL.
+   - **Land ("land <task>")**: run `python "$R/route.py" land "<task>" [--target <branch>] [--patch]` (commits leftover tests, merges the target in, runs tests, bumps the plugin version, fast-forwards the target, removes the worktree and branch, updates the installed plugin; never pushes) and relay its output. A plan should not bump `plugin.json`; `land` does it.
    - **Manual ("route <task>")**: `python "$R/route.py" route "<plan>"`, then tell the user the routed model and the interactive command. Do not run it.
 3. Quick task (`quick <text>` / `route quick <text>`): when the user says `quick <text>` / `route quick <text>`, run in the
    background `python "$R/quick.py" "<text>" --done "<item>" ...` with 1-3 `--done` items written from the request; add

@@ -598,6 +598,8 @@ def cmd_commands(args, cfg):
             repo_commands.remember(name, kind, value)
         else:
             repo_commands.forget(name, kind)  # --set-build "" clears the remembered command
+    if args.set_commit_tests is not None:
+        repo_commands.set_commit_tests(name, args.set_commit_tests == "true")
     stored = repo_commands.remembered(name)
     detected = repo_commands.detect(repo)
     print(f"repo: {name}")
@@ -608,6 +610,11 @@ def cmd_commands(args, cfg):
             print(f"{kind}: {detected[kind]} (detected)")
         else:
             print(f"{kind}: none")
+
+
+def cmd_land(args, cfg):
+    import land
+    land.run(args, cfg)
 
 
 def cmd_container(args, cfg):
@@ -651,6 +658,10 @@ def main():
     commands.add_argument("--repo")
     commands.add_argument("--set-build")
     commands.add_argument("--set-test")
+    commands.add_argument("--set-commit-tests", choices=["true", "false"],
+                          help="whether land commits leftover tests (false: save a patch and discard)")
+    import land
+    land.add_arguments(sub.add_parser("land"))
     container_parser = sub.add_parser("container")
     container_sub = container_parser.add_subparsers(dest="container_cmd", required=True)
     container_sub.add_parser("build")
@@ -658,7 +669,7 @@ def main():
     args = parser.parse_args()
     handlers = {"route": cmd_route, "record": cmd_record, "stats": cmd_stats, "dashboard": cmd_dashboard,
                 "doctor": cmd_doctor, "commands": cmd_commands, "container": cmd_container,
-                "agy-login": cmd_agy_login}
+                "agy-login": cmd_agy_login, "land": cmd_land}
     handlers[args.cmd](args, load_config())
 
 

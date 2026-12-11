@@ -14,6 +14,7 @@ from route import DATA  # noqa: E402
 
 REPOS = DATA / "repos.json"
 KINDS = ("build", "test")
+COMMIT_TESTS = "commitTests"  # false: land saves leftover tests as a patch instead of committing them
 if sys.platform == "win32":
     import msvcrt
 else:
@@ -192,7 +193,7 @@ def update(repo_name, change):
         entry = dict(entry) if isinstance(entry, dict) else {}
         if not change(entry):
             return
-        if any(entry.get(kind) for kind in KINDS):
+        if any(entry.get(kind) for kind in KINDS) or COMMIT_TESTS in entry:
             entry["updated"] = date.today().isoformat()
             data[repo_name] = entry
         else:
@@ -222,6 +223,15 @@ def remember(repo_name, kind, command):
         if entry.get(kind) == command:
             return False
         entry[kind] = command
+        return True
+    update(repo_name, change)
+
+
+def set_commit_tests(repo_name, value):
+    def change(entry):
+        if entry.get(COMMIT_TESTS) == value:
+            return False
+        entry[COMMIT_TESTS] = value
         return True
     update(repo_name, change)
 

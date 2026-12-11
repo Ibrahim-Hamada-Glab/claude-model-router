@@ -84,6 +84,7 @@ In a Claude Code session inside a git repo:
 | `approved` / `run <task>` | Full pipeline in the background; you get PASS/FAIL and the branch name |
 | `quick <task text>` | One-line task: writes `.plans/quick-<slug>.md` and runs the full pipeline (size S/M only) |
 | `pr <task>` | Push the branch and open a draft PR (GitHub only, needs `gh auth login`) |
+| `land <task>` | Commit leftover tests, merge the target in, run tests, bump the plugin version, fast-forward the target, remove the worktree and update the installed plugin (nothing is pushed) |
 | `route <task>` | Only picks the model and prints the interactive command for you to run |
 | `review <task>` | Independent review of the current branch against the plan |
 | `fix them` / `escalate` | Another fix round, or re-route one size up |
