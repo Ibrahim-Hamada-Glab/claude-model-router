@@ -15,4 +15,8 @@ ENV HOME=/home/agent \
 ARG AGY_INSTALL
 RUN test -n "$AGY_INSTALL" && /bin/bash -c "$AGY_INSTALL"
 
+# The sign-in volume mounts here; the folder must exist in the image, owned by agent, so Docker seeds a new
+# volume with agent's ownership (a missing folder becomes a root-owned mount point that agy cannot write to)
+RUN mkdir -p /home/agent/.gemini
+
 WORKDIR /work
