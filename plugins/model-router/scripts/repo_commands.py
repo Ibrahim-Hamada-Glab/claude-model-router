@@ -1,6 +1,10 @@
 """Per-repo memory of build and test commands, kept in the router data folder (repos.json)."""
 import json
+import os
 import sys
+import tempfile
+import time
+from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 
@@ -9,6 +13,14 @@ from route import DATA  # noqa: E402
 
 REPOS = DATA / "repos.json"
 KINDS = ("build", "test")
+# Parallel pipeline runs update repos.json; a lock file serializes read-modify-write
+LOCK_WAIT_SECONDS = 10
+LOCK_STALE_SECONDS = 60
+LOCK_POLL_SECONDS = 0.1
+
+
+class Unreadable(Exception):
+    """repos.json exists but cannot be read; saving would wipe the other repos' commands."""
 
 
 def detect_build(repo):
@@ -48,23 +60,99 @@ def detect(repo_path):
     return {"build": detect_build(repo), "test": detect_test(repo)}
 
 
-def load():
+def read(strict=False):
+    """The saved commands; {} when there is no file. An unreadable file is {} (with a warning), or raises
+    Unreadable when strict, so a caller about to save never replaces it."""
     if not REPOS.is_file():
         return {}
     try:
         data = json.loads(REPOS.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict):
+            raise ValueError("not a JSON object")
     except (OSError, ValueError) as error:
+        if strict:
+            raise Unreadable(f"{REPOS}: {error}") from error
         print(f"warning: cannot read {REPOS}: {error}", file=sys.stderr)
         return {}
-    return data if isinstance(data, dict) else {}
+    return data
+
+
+def load():
+    return read()
 
 
 def save(data):
+    """Write atomically (temp file + replace), so a crash or a reader never sees half a file."""
     try:
         REPOS.parent.mkdir(parents=True, exist_ok=True)
-        REPOS.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        fd, tmp = tempfile.mkstemp(dir=REPOS.parent, prefix=".repos-", suffix=".json")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+                f.write(json.dumps(data, indent=2))
+            os.replace(tmp, REPOS)
+        except BaseException:
+            os.unlink(tmp)
+            raise
     except OSError as error:
         print(f"warning: cannot write {REPOS}: {error}", file=sys.stderr)
+
+
+@contextmanager
+def locked():
+    """Hold repos.json.lock for a read-modify-write; a lock older than LOCK_STALE_SECONDS is a crashed run's.
+    Yields False (and the caller skips its update) when the lock cannot be taken in time."""
+    lock = REPOS.with_name(REPOS.name + ".lock")
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    while True:
+        try:
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            break
+        except FileExistsError:
+            try:
+                if time.time() - lock.stat().st_mtime > LOCK_STALE_SECONDS:
+                    lock.unlink()
+                    continue
+            except OSError:
+                continue  # removed by its owner meanwhile
+            if time.monotonic() > deadline:
+                print(f"warning: {lock} is held by another run; command not remembered", file=sys.stderr)
+                yield False
+                return
+            time.sleep(LOCK_POLL_SECONDS)
+        except OSError as error:
+            print(f"warning: cannot lock {REPOS}: {error}", file=sys.stderr)
+            yield False
+            return
+    try:
+        yield True
+    finally:
+        try:
+            lock.unlink()
+        except OSError:
+            pass
+
+
+def update(repo_name, change):
+    """Apply change(entry) to the repo's entry under the lock; never overwrites an unreadable repos.json."""
+    with locked() as held:
+        if not held:
+            return
+        try:
+            data = read(strict=True)
+        except Unreadable as error:
+            print(f"warning: {error}; not overwriting it (fix or delete the file)", file=sys.stderr)
+            return
+        entry = data.get(repo_name)
+        entry = dict(entry) if isinstance(entry, dict) else {}
+        if not change(entry):
+            return
+        if any(entry.get(kind) for kind in KINDS):
+            entry["updated"] = date.today().isoformat()
+            data[repo_name] = entry
+        else:
+            data.pop(repo_name, None)
+        save(data)
 
 
 def remembered(repo_name):
@@ -84,13 +172,17 @@ def remember(repo_name, kind, command):
     command = (command or "").strip()
     if not command:
         return
-    data = load()
-    entry = data.get(repo_name)
-    if not isinstance(entry, dict):
-        entry = {}
-    if entry.get(kind) == command:
-        return
-    entry[kind] = command
-    entry["updated"] = date.today().isoformat()
-    data[repo_name] = entry
-    save(data)
+
+    def change(entry):
+        if entry.get(kind) == command:
+            return False
+        entry[kind] = command
+        return True
+    update(repo_name, change)
+
+
+def forget(repo_name, kind):
+    """Drop a remembered command, so detection (or the plan's own line) is used again."""
+    if kind not in KINDS:
+        raise ValueError(f"kind must be one of {KINDS}")
+    update(repo_name, lambda entry: entry.pop(kind, None) is not None)

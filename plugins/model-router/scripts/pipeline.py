@@ -469,6 +469,9 @@ def main():
         if isinstance(stop.code, str) and stop.code or isinstance(stop.code, int) and stop.code:
             notify(f"model-router: {task} STOPPED", str(stop.code).splitlines()[0], cfg)
         raise
+    except (Exception, KeyboardInterrupt) as error:
+        notify(f"model-router: {task} STOPPED", f"{type(error).__name__}: {error}".splitlines()[0], cfg)
+        raise
     if result:
         verdict, summary = result
         notify(f"model-router: {task} {verdict}", summary, cfg)

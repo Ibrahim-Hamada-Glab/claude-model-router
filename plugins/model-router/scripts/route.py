@@ -590,9 +590,13 @@ def cmd_commands(args, cfg):
     top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, cwd=folder)
     repo = Path(top.stdout.strip()) if top.returncode == 0 and top.stdout.strip() else folder
     name = repo_name(repo / "x") or repo.name
-    if args.set_build or args.set_test:
-        repo_commands.remember(name, "build", args.set_build)
-        repo_commands.remember(name, "test", args.set_test)
+    for kind, value in (("build", args.set_build), ("test", args.set_test)):
+        if value is None:
+            continue
+        if value.strip():
+            repo_commands.remember(name, kind, value)
+        else:
+            repo_commands.forget(name, kind)  # --set-build "" clears the remembered command
     stored = repo_commands.remembered(name)
     detected = repo_commands.detect(repo)
     print(f"repo: {name}")

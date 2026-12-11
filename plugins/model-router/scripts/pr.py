@@ -15,7 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from review import VERDICT_RE, git  # noqa: E402
-from route import load_config, load_scores, plan_info, section  # noqa: E402
+from route import load_config, load_scores, plan_info, repo_name, section  # noqa: E402
 
 TITLE_MAX = 72
 BODY_MAX = 60000
@@ -23,8 +23,9 @@ SHA_LENGTH = 7
 REVIEWS_DIR = Path.home() / ".claude" / "reviews"
 GITHUB_REMOTE_RE = re.compile(r"^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)")
 NO_REVIEW = "No review report found."
-# review.py writes the verified review, then the first-pass review inside <details>...</details>
-DETAILS_OPEN = "<details>"
+# review.py writes the verified review, then the first-pass review inside <details>...</details>; match the exact
+# opening it writes, last occurrence, so a literal "<details>" in the verifier's own text cannot split the report
+DETAILS_OPEN = "<details><summary>First-pass review"
 DETAILS_CLOSE = "</details>"
 
 
@@ -80,7 +81,8 @@ def review_summary(report):
     """Verdict line plus the Checklist and Confirmed sections of the router's review report."""
     if not report:
         return NO_REVIEW
-    verified, _, first_pass = report.partition(DETAILS_OPEN)
+    split = report.rfind(DETAILS_OPEN)
+    verified, first_pass = (report[:split], report[split:]) if split >= 0 else (report, "")
     first_pass = first_pass.split(DETAILS_CLOSE, 1)[0]
     parts = []
     verdict = VERDICT_RE.search(verified)
@@ -113,9 +115,10 @@ def pr_body(plan_text, review_report, commit_review_text, info, sha7="", score=N
     return "\n\n".join(parts)[:BODY_MAX]
 
 
-def latest_score(task, model):
-    """Score of the latest scores.jsonl record for this task and model, or None."""
-    records = [r for r in load_scores() if r.get("plan") == task and r.get("model") == model]
+def latest_score(task, model, repo):
+    """Score of the latest scores.jsonl record for this repo, task and model, or None."""
+    records = [r for r in load_scores()
+               if r.get("plan") == task and r.get("model") == model and r.get("repo") == repo]
     return records[-1].get("score") if records else None
 
 
@@ -146,7 +149,7 @@ def main():
     report = report_file.read_text(encoding="utf-8-sig") if report_file.is_file() else None
     sha7 = git(["rev-parse", "HEAD"], worktree).strip()[:SHA_LENGTH]
     info = plan_info(plan_text)
-    score = latest_score(plan_file.stem, info["model"])
+    score = latest_score(plan_file.stem, info["model"], repo_name(plan_file))
     title = pr_title(plan_text, plan_file.stem)
     body = pr_body(plan_text, report, commit_review(worktree), info, sha7, score)
 

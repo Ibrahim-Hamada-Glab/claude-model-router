@@ -102,7 +102,7 @@ python plugins/model-router/scripts/quick.py "<task>" [--size M] [--done "..."] 
 python plugins/model-router/scripts/route.py route .plans/<task>.md
 python plugins/model-router/scripts/review.py .plans/<task>.md --base main --round 0
 python plugins/model-router/scripts/route.py stats
-python plugins/model-router/scripts/route.py commands --repo . [--set-build CMD] [--set-test CMD]
+python plugins/model-router/scripts/route.py commands --repo . [--set-build CMD] [--set-test CMD] (an empty CMD clears it)
 python plugins/model-router/scripts/route.py doctor --repo . --base main --task <task>
 python plugins/model-router/scripts/route.py container build
 python plugins/model-router/scripts/route.py agy-login

@@ -17,7 +17,9 @@ VERSION_TIMEOUT_SECONDS = 10
 CONTAINER_WORK = "/work"
 CONTAINER_AUTH = "/home/agent/.gemini"
 HOST_AUTO_STATE = DATA / "agy-host-auto.json"
-AUTO_DENIAL_REASONS = ("permission denied", "tool call denied by hook")
+# Only agy's own permission denial moves a run into the container; a denial by the user's pre-tool hook is a
+# safety rule and must never be bypassed by retrying with --dangerously-skip-permissions
+AUTO_DENIAL_REASONS = ("permission denied",)
 
 
 def host_auto_key():
