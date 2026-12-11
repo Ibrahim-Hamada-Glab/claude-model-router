@@ -24,7 +24,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import tips  # noqa: E402
 from notify import notify  # noqa: E402
-from review import git, run_review  # noqa: E402
+from review import MAX_FIX_ROUNDS, git, run_review  # noqa: E402
 from route import LEARNINGS_HEADER, claude_env, doctor, load_config, parse_target, plan_info, record_score, repo_name, route_plan, set_routing_fields  # noqa: E402
 
 PLANS_EXCLUDE = ".plans/"
@@ -357,6 +357,43 @@ def last_line(run):
     return (run["stderr"] or run["response"].strip() or "no output").splitlines()[-1][:FIELD_LIMIT]
 
 
+def escalated_target(cfg, worktree_plan, current, forced):
+    """Target for the last fix round: one size up, unless the model was forced or the size is already the top."""
+    sizes = cfg["sizes"]
+    if forced:
+        print("escalation skipped: a forced model is never swapped")
+        return current
+    if plan_info(worktree_plan.read_text(encoding="utf-8-sig"))["routed_size"] == sizes[-1]:
+        print(f"escalation skipped: already size {sizes[-1]}")
+        return current
+    return route_plan(worktree_plan, cfg, escalate=True)["target"]
+
+
+def fix_round(cfg, worktree, worktree_plan, target, round_number, base):
+    """One headless fix run by target, then a new review; None (after saying why) when the round cannot continue."""
+    report = f".plans/{worktree_plan.stem}.review.md"
+    prompt = cfg["pipeline"]["fixPrompt"].format(plan=f".plans/{worktree_plan.name}", report=report)
+    argv = implementer_argv(cfg, target, prompt)
+    if not argv:
+        print(f"fix round {round_number} stopped: {target['cli']} CLI not installed")
+        return None
+    head = git(["rev-parse", "HEAD"], worktree).strip()
+    print(f"fix round {round_number}: " + " ".join(argv))
+    run = run_implementer(cfg, argv, worktree, claude_env() if target["cli"] == "claude" else None)
+    if run["timeout"]:
+        print(f"fix round {round_number} timed out after {cfg['pipeline']['timeoutSeconds']}s")
+        return None
+    commits = int(git(["rev-list", "--count", f"{head}..HEAD"], worktree).strip())
+    problem = setup_failure(run, commits)
+    if problem:
+        print(f"fix round {round_number} stopped, setup failure: {problem} ({last_line(run)})")
+        return None
+    if run["returncode"] != 0 or commits == 0:
+        print(f"fix round {round_number} stopped: exit {run['returncode']}, {commits} new commits ({last_line(run)})")
+        return None
+    return run_review(worktree_plan, base, round_number)
+
+
 def main():
     # Progress lines carry paths and commands from the model; a piped Windows console must not fail on them
     sys.stdout.reconfigure(errors="replace")
@@ -467,15 +504,28 @@ def run(args, cfg):
                  + f"\nworktree kept at {worktree}")
 
     review = run_review(worktree_plan, args.base, 0)
+    round_number, escalated = 0, False
+    while review["verdict"] in ("FAIL", "BUILD_FAIL") and round_number < MAX_FIX_ROUNDS:
+        round_number += 1
+        last_round = round_number == MAX_FIX_ROUNDS
+        round_target = escalated_target(cfg, worktree_plan, target, forced) if last_round else target
+        escalated = escalated or round_target != target
+        result = fix_round(cfg, worktree, worktree_plan, round_target, round_number, args.base)
+        if result is None:
+            print(f"fix rounds stopped, nothing more scored; worktree kept at {worktree}, fix it manually")
+            break
+        review = result
+        print(f"fix round {round_number} by {round_target['cli']}/{round_target['model']}: {review['verdict']}")
     verdict = review["verdict"]
+    approach += f"; fix rounds: {round_number}" + (f"; escalated to {round_target['model']}" if escalated else "")
     passed_clean = verdict == "PASS" and review["bugs"] == 0
     record_learning(
         repo, info, "success" if passed_clean else "partial" if verdict == "PASS" else "failure",
         f"{info['model']} passed independent review ({review['reviewer']}); "
         f"{review['files']} files, {review['lines']} lines" if verdict == "PASS" else "none",
         review["first_confirmed"] or "none", approach)
-    print(f"\npipeline done: {verdict}. Work is on branch {branch} in {worktree}; merge it when you are happy.")
-    return verdict, f"branch {branch}"
+    print(f"\npipeline done: {verdict} after {round_number} fix rounds. Work is on branch {branch} in {worktree}; merge it when you are happy.")
+    return verdict, f"branch {branch}, {round_number} fix rounds"
 
 
 if __name__ == "__main__":

@@ -28,7 +28,8 @@ improves over time. A dashboard app shows where your quota goes and which model 
                                             sign-in/quota/permission failures are not scored: retry on the fallback
                                4. review    build gate -> scope check -> reviewer from the OTHER model family -> verifier
                                5. score     result, fix rounds, confirmed bugs, time, tokens -> scores.jsonl
- you: merge the branch, or "fix" / "escalate"
+                               6. fix       on FAIL: up to 2 rounds (same model, then one size up), each re-reviewed
+ you: merge the branch (manual "fix" / "escalate" only after the 2 automatic rounds)
 ```
 
 | Piece | What it does |
@@ -152,7 +153,7 @@ Default routes:
 | `quota.minRemainingPct` | Quota threshold for agy pools (default 25) |
 | `scoring` | `minSamples`, `escalateBelow`, penalties, `halfLifeDays`, `exploreEvery` |
 | `sizeFileLimits` | Files per size, used by planner calibration |
-| `pipeline` | Branch prefix, timeout, implementer prompt |
+| `pipeline` | Branch prefix, timeout, implementer and fix-round prompts |
 
 ## Dashboard
 
