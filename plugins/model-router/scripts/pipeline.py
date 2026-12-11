@@ -24,7 +24,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import tips  # noqa: E402
 from review import git, run_review  # noqa: E402
-from route import LEARNINGS_HEADER, claude_env, doctor, load_config, parse_target, plan_info, record_score, route_plan, set_routing_fields  # noqa: E402
+from route import LEARNINGS_HEADER, claude_env, doctor, load_config, parse_target, plan_info, record_score, repo_name, route_plan, set_routing_fields  # noqa: E402
 
 PLANS_EXCLUDE = ".plans/"
 LEARN = Path(__file__).resolve().with_name("learn.py")
@@ -394,8 +394,9 @@ def main():
     info = plan_info(worktree_plan.read_text(encoding="utf-8-sig"))
     add_recalled_learnings(repo, worktree_plan, info["tags"])
     add_memory_decisions(repo, worktree_plan, info["tags"])
-    # Same parsed model id that review.py saves tips under
-    tips.append_to_plan(worktree_plan, repo.name, info["model"], cfg["tips"]["maxPerRun"])
+    # Same repo and parsed model keys that review.py saves tips under
+    tips_repo = repo_name(plan) or repo.name
+    tips.append_to_plan(worktree_plan, tips_repo, info["model"], cfg["tips"]["maxPerRun"])
     approach = f"route {routed['size']} ({'; '.join(routed['reasons'])})"
     prompt = cfg["pipeline"]["prompt"].format(plan=f".plans/{plan.name}")
     print(f"worktree: {worktree} (branch {branch})")
@@ -416,6 +417,7 @@ def main():
             set_routing_fields(worktree_plan, {"CLI": target["cli"], "Model": target["model"],
                                                "Route kind": f"{info['route_kind'] or 'primary'}+setup-fallback"})
             info = plan_info(worktree_plan.read_text(encoding="utf-8-sig"))
+            tips.append_to_plan(worktree_plan, tips_repo, info["model"], cfg["tips"]["maxPerRun"])
             print(f"retrying on fallback: {target['cli']} / {target['model']}")
         argv = implementer_argv(cfg, target, prompt)
         if not argv:

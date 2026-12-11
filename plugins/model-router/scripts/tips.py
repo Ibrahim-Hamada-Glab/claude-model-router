@@ -1,5 +1,6 @@
 """Per-model tips: confirmed review findings distilled into one-line tips that later runs of that model receive."""
 import json
+import re
 import subprocess
 import sys
 from datetime import date
@@ -90,10 +91,19 @@ def load(repo_name, model, limit):
     return tips
 
 
+TIPS_BLOCK_RE = re.compile(rf"\n*^{re.escape(TIPS_HEADER)}\s*$.*?(?=^## |\Z)", re.M | re.S)
+
+
 def append_to_plan(plan, repo_name, model, limit):
+    """Give the plan this model's tips, replacing tips added earlier for another model (setup fallback)."""
+    plan = Path(plan)
+    text = plan.read_text(encoding="utf-8-sig")
+    stripped = TIPS_BLOCK_RE.sub("", text)
+    if stripped != text:
+        plan.write_text(stripped, encoding="utf-8", newline="")
     tips = load(repo_name, model, limit)
     if not tips:
         return
     body = "".join(f"- {tip}\n" for tip in tips)
-    with Path(plan).open("a", encoding="utf-8", newline="") as f:
+    with plan.open("a", encoding="utf-8", newline="") as f:
         f.write(f"\n\n{TIPS_HEADER}\nMistakes this model made in earlier reviews of this repo; avoid them:\n\n{body}")
