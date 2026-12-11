@@ -101,6 +101,7 @@ python plugins/model-router/scripts/quick.py "<task>" [--size M] [--done "..."] 
 python plugins/model-router/scripts/route.py route .plans/<task>.md
 python plugins/model-router/scripts/review.py .plans/<task>.md --base main --round 0
 python plugins/model-router/scripts/route.py stats
+python plugins/model-router/scripts/route.py commands --repo . [--set-build CMD] [--set-test CMD]
 python plugins/model-router/scripts/route.py doctor --repo . --base main --task <task>
 ```
 
@@ -144,6 +145,8 @@ Default routes:
 
 ## Configuration
 
+`~/.claude/plugins/data/model-router/repos.json` remembers each repo's build and test commands (detected from project files, saved once a build passes the review gate); plans without a `- Build:` line and quick tasks use them. Show or set them with `route.py commands`.
+
 `~/.claude/plugins/data/model-router/routing.json` overrides the plugin defaults key by key:
 
 | Key | Meaning |
@@ -151,6 +154,7 @@ Default routes:
 | `routes.<size>` | Targets `{cli, model, pool?}`; best score wins, config order breaks ties and unscored starts |
 | `candidates.<size>` | Extra models to explore and then compete on score |
 | `headless` / `clis` | Command templates for pipeline runs / interactive runs |
+| `notify` | A Windows toast appears when a pipeline run ends; disable with `"notify": {"enabled": false}` |
 | `reviewers` | First-pass reviewer models (`claude`, `agy`) |
 | `quota.minRemainingPct` | Quota threshold for agy pools (default 25) |
 | `scoring` | `minSamples`, `escalateBelow`, penalties, `halfLifeDays`, `exploreEvery` |

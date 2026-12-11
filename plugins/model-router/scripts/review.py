@@ -21,6 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from route import claude_env, load_config, plan_info, pool_ok, quota_remaining, record_score, repo_name, section  # noqa: E402
+import repo_commands  # noqa: E402
 import tips  # noqa: E402
 
 TIMEOUT_SECONDS = 900
@@ -190,16 +191,18 @@ def run_build(command, repo):
 
 
 def original_plan_build(plan, repo):
-    """Build command from the main repo's copy of the plan when reviewing a pipeline worktree, so an implementer
-    editing its own (git-ignored) plan copy cannot change what the build gate runs."""
+    """(True, build) when the plan is a pipeline worktree copy with a main-repo original: build is that original's
+    command (None when it names none), so an implementer editing its own (git-ignored) plan copy, or text the
+    pipeline appended to it, cannot change what the build gate runs or what gets remembered.
+    (False, None) when the plan is itself the original."""
     common = Path(git(["rev-parse", "--path-format=absolute", "--git-common-dir"], repo).strip())
     original = common.parent / ".plans" / plan.name
     if original.resolve() == plan.resolve() or not original.is_file():
-        return None
-    return plan_info(original.read_text(encoding="utf-8-sig"))["build"]
+        return False, None
+    return True, plan_info(original.read_text(encoding="utf-8-sig"))["build"]
 
 
-def build_gate(plan, info, repo, base, round_number, cfg):
+def build_gate(plan, info, repo, base, round_number, cfg, name):
     """None when the build passes (or the plan names no build); otherwise a BUILD_FAIL result.
     A failed build counts as a fix round; it is scored only when no rounds are left."""
     if not info["build"]:
@@ -208,6 +211,7 @@ def build_gate(plan, info, repo, base, round_number, cfg):
     passed, output = run_build(info["build"], repo)
     print(f"build ({info['build']}): {'passed' if passed else 'FAILED'}")
     if passed:
+        repo_commands.remember(name, "build", info["build"])
         return None
     files, lines = diff_size(base, repo)
     plan.with_name(plan.stem + ".review.md").write_text(
@@ -236,8 +240,15 @@ def run_review(plan, base, round_number):
     diff = git(["diff", "--stat", "--patch", f"{base}...HEAD", "--", ".", ":(exclude).plans"], repo)
     if not diff.strip():
         sys.exit(f"no changes between {base} and HEAD")
-    info["build"] = original_plan_build(plan, repo) or info["build"]
-    build_failure = build_gate(plan, info, repo, base, round_number, cfg)
+    has_original, original_build = original_plan_build(plan, repo)
+    if has_original:
+        info["build"] = original_build
+    name = repo_name(plan) or repo.name
+    if not info["build"]:
+        info["build"] = repo_commands.get(name, repo)["build"]
+        if info["build"]:
+            print(f"build command from repo memory: {info['build']}")
+    build_failure = build_gate(plan, info, repo, base, round_number, cfg, name)
     if build_failure:
         return build_failure
     if len(diff) > MAX_DIFF_CHARS:
@@ -289,7 +300,7 @@ def run_review(plan, base, round_number):
     confirmed = (section(verified, "## Confirmed") or "").strip()
     if confirmed and not confirmed.startswith("None") and info["model"]:
         learned = tips.distill(confirmed, repo, cfg)
-        saved = tips.save(repo_name(plan) or repo.name, info["model"], plan.stem, learned)
+        saved = tips.save(name, info["model"], plan.stem, learned)
         print(f"tips saved: {saved}")
     return {"verdict": verdict, "bugs": bugs, "files": files, "lines": lines, "reviewer": reviewer,
             "first_confirmed": "" if confirmed.startswith("None") else confirmed.splitlines()[0] if confirmed else ""}

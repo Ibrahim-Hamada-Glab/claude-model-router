@@ -11,6 +11,7 @@
     "agy":    ["agy", "--mode", "auto", "--model", "{model}", "--output-format", "stream-json", "-p", "{prompt}"],
     "claude": ["claude", "-p", "--model", "{model}", "--permission-mode", "auto", "--output-format", "json", "{prompt}"]
   },
+  "notify": { "enabled": true },
   "pipeline": {
     "branchPrefix": "ai/",
     "timeoutSeconds": 3600,

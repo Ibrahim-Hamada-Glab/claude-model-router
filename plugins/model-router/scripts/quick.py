@@ -11,7 +11,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pipeline import ensure_plans_excluded  # noqa: E402
 from review import git  # noqa: E402
-from route import load_config  # noqa: E402
+import repo_commands  # noqa: E402
+from route import load_config, repo_name  # noqa: E402
 
 QUICK_PREFIX = "quick-"
 SLUG_WORDS = 6
@@ -81,18 +82,6 @@ def detect_tags(repo):
     if any((d / "pyproject.toml").is_file() for d in dirs) or any(p.is_file() for p in repo.glob("*.py")):
         tags.append("python")
     return sorted(tags)[:MAX_TAGS]
-
-
-def detect_build(repo):
-    repo = Path(repo)
-    slns = sorted(p for p in repo.glob("*.sln") if p.is_file())
-    if len(slns) == 1:
-        return f"dotnet build {slns[0].name}"
-    if (repo / "angular.json").is_file() or (repo / "tsconfig.json").is_file():
-        return "npx tsc --noEmit"
-    if (repo / "pyproject.toml").is_file() and (repo / "tests").is_dir():
-        return "python -m unittest discover -s tests"
-    return None
 
 
 def plan_text(task, slug, base, size, risk, work, tags, build, done):
@@ -174,7 +163,8 @@ def main():
     work = guess_work(task)
     tags = ([t.strip().lower() for t in args.tags.split(",") if t.strip()]
             if args.tags is not None else detect_tags(repo))
-    build = (args.build.strip() or None) if args.build is not None else detect_build(repo)
+    build = (args.build.strip() or None) if args.build is not None else repo_commands.get(
+        repo_name(repo / "x") or repo.name, repo)["build"]
 
     ensure_plans_excluded(repo)
     plan = repo / ".plans" / f"{slug}.md"
