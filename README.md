@@ -147,6 +147,7 @@ Default routes:
 | `routes.<size>` | Targets `{cli, model, pool?}`; best score wins, config order breaks ties and unscored starts |
 | `candidates.<size>` | Extra models to explore and then compete on score |
 | `headless` / `clis` | Command templates for pipeline runs / interactive runs |
+| `notify` | A Windows toast appears when a pipeline run ends; disable with `"notify": {"enabled": false}` |
 | `reviewers` | First-pass reviewer models (`claude`, `agy`) |
 | `quota.minRemainingPct` | Quota threshold for agy pools (default 25) |
 | `scoring` | `minSamples`, `escalateBelow`, penalties, `halfLifeDays`, `exploreEvery` |

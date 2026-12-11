@@ -23,6 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import tips  # noqa: E402
+from notify import notify  # noqa: E402
 from review import git, run_review  # noqa: E402
 from route import LEARNINGS_HEADER, claude_env, doctor, load_config, parse_target, plan_info, record_score, repo_name, route_plan, set_routing_fields  # noqa: E402
 
@@ -367,6 +368,20 @@ def main():
     args = parser.parse_args()
 
     cfg = load_config()
+    task = Path(args.plan).stem
+    try:
+        result = run(args, cfg)
+    except SystemExit as stop:
+        if isinstance(stop.code, str) and stop.code or isinstance(stop.code, int) and stop.code:
+            notify(f"model-router: {task} STOPPED", str(stop.code).splitlines()[0], cfg)
+        raise
+    if result:
+        verdict, summary = result
+        notify(f"model-router: {task} {verdict}", summary, cfg)
+
+
+def run(args, cfg):
+    """Run the pipeline; returns (verdict, summary), or None for a dry run."""
     plan = Path(args.plan).resolve()
     if not plan.is_file():
         sys.exit(f"plan not found: {plan}")
@@ -408,7 +423,7 @@ def main():
         argv = implementer_argv(cfg, attempts[0], prompt)
         print("implementer: " + (" ".join(argv) if argv else f"{attempts[0]['cli']} not installed"))
         print("dry run: stopped before starting the model")
-        return
+        return None
 
     setup_problems = []
     for number, target in enumerate(attempts):
@@ -460,6 +475,7 @@ def main():
         f"{review['files']} files, {review['lines']} lines" if verdict == "PASS" else "none",
         review["first_confirmed"] or "none", approach)
     print(f"\npipeline done: {verdict}. Work is on branch {branch} in {worktree}; merge it when you are happy.")
+    return verdict, f"branch {branch}"
 
 
 if __name__ == "__main__":
