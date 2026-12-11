@@ -38,6 +38,7 @@ improves over time. A dashboard app shows where your quota goes and which model 
 | `review.py` | Build gate, free scope check, independent first-pass review, verifier pass, automatic scoring |
 | `tips.py` | Distills confirmed review findings into per-model, per-repo tips (`tips.jsonl`) added to later plans |
 | `pipeline.py` | Hands-off run: route, worktree, headless implementer, review, score, learning record |
+| `container.py` | Runs headless `agy` inside an isolated Docker container when host `agy --mode auto` is auto-denied; host commits edits |
 | `pr.py` | Pushes a pipeline branch and opens a draft GitHub PR (plan goal, review report, commit review) via `gh` |
 | `route-task` skill | Tells Claude when and how to run the scripts (`run`, `route`, `review`, `router stats`) |
 | `dashboard/` | .NET 10 API + Angular 22 app (Docker) with usage insights |
@@ -103,7 +104,21 @@ python plugins/model-router/scripts/review.py .plans/<task>.md --base main --rou
 python plugins/model-router/scripts/route.py stats
 python plugins/model-router/scripts/route.py commands --repo . [--set-build CMD] [--set-test CMD]
 python plugins/model-router/scripts/route.py doctor --repo . --base main --task <task>
+python plugins/model-router/scripts/route.py container build
+python plugins/model-router/scripts/route.py agy-login
 ```
+
+### Gemini in a container
+
+On hosts where `agy`'s native sandbox is unavailable (such as Windows 10), headless `agy --mode auto` auto-denies shell commands. The pipeline tries host `agy --mode auto` first once; on permission denial it remembers that for the current OS build + `agy` version and runs `agy` (first run and fix rounds) inside a Docker container with `--dangerously-skip-permissions`, `--cap-drop ALL` and `no-new-privileges`.
+
+One-time setup:
+
+1. Start Docker Desktop.
+2. Build the image: `python plugins/model-router/scripts/route.py container build`
+3. Print the interactive sign-in command and run it once in your own terminal: `python plugins/model-router/scripts/route.py agy-login`
+
+Only the task's worktree (`/work`) and the dedicated `model-router-agy-auth` volume (`/home/agent/.gemini`) are mounted — never your host home directory, `~/.ssh`, the Docker socket or the main repo's `.git`. The container has no git access; after `agy` finishes editing, building and testing, the host pipeline commits its changes.
 
 ## Routing rules
 
@@ -155,6 +170,7 @@ Default routes:
 | `candidates.<size>` | Extra models to explore and then compete on score |
 | `headless` / `clis` | Command templates for pipeline runs / interactive runs |
 | `notify` | A Windows toast appears when a pipeline run ends; disable with `"notify": {"enabled": false}` |
+| `container` | Isolated Docker runtime for `agy` (`enabled`, `image`, `authVolume`, `agyInstall`, `cpus`, `memory`) |
 | `reviewers` | First-pass reviewer models (`claude`, `agy`) |
 | `quota.minRemainingPct` | Quota threshold for agy pools (default 25) |
 | `scoring` | `minSamples`, `escalateBelow`, penalties, `halfLifeDays`, `exploreEvery` |

@@ -45,6 +45,7 @@ Scripts: `R="${CLAUDE_PLUGIN_ROOT}/scripts"`. Config: `~/.claude/plugins/data/mo
       retries once on the size's fallback target. If both fail, nothing is scored; tell the user what to fix.
    `python "$R/route.py" commands [--repo <repo>] [--set-build CMD] [--set-test CMD]` shows or sets a repo's remembered build/test commands; plans without a `- Build:` line use them.
 6. Pre-flight only: `python "$R/route.py" doctor --repo <repo> --base <ref> [--task <task>]`.
+   **Gemini in a container**: host `agy --mode auto` runs first; when it hits a permission denial (e.g. Windows 10 lacks `agy`'s sandbox), that machine state is remembered and `agy` implementer runs (first run and fix rounds) run with `--dangerously-skip-permissions` inside an isolated Docker container. One-time setup: start Docker Desktop, run `python "$R/route.py" container build`, then run the command printed by `python "$R/route.py" agy-login` in your own terminal. Only `<worktree>:/work` and `<authVolume>:/home/agent/.gemini` are mounted (never host home, `~/.ssh`, the Docker socket or the main repo `.git`), and the host pipeline commits `agy`'s edits.
 7. Reporting: `python "$R/route.py" stats` (scores per size/model/work, avg minutes/tokens, planner calibration) and
    `python "$R/route.py" dashboard` (writes a local HTML file and prints its path; open it in the browser).
    Full dashboard app: `docker compose up -d` in the `dashboard` folder of the claude-model-router repo, then http://localhost:8085.
