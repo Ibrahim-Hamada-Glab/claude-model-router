@@ -570,6 +570,25 @@ def cmd_record(args, cfg):
     print(record_score(args.plan, args.result, args.rounds, args.bugs, cfg, args.files, args.lines))
 
 
+def cmd_commands(args, cfg):
+    import repo_commands
+    repo = Path(args.repo or ".").resolve()
+    name = repo_name(repo / "x") or repo.name
+    if args.set_build or args.set_test:
+        repo_commands.remember(name, "build", args.set_build)
+        repo_commands.remember(name, "test", args.set_test)
+    stored = repo_commands.remembered(name)
+    detected = repo_commands.detect(repo)
+    print(f"repo: {name}")
+    for kind in repo_commands.KINDS:
+        if stored.get(kind):
+            print(f"{kind}: {stored[kind]} (remembered)")
+        elif detected[kind]:
+            print(f"{kind}: {detected[kind]} (detected)")
+        else:
+            print(f"{kind}: none")
+
+
 def main():
     # Model-written review text (arrows, quotes) must not crash a cp1252 Windows console
     sys.stdout.reconfigure(errors="replace")
@@ -593,9 +612,13 @@ def main():
     check.add_argument("--base")
     check.add_argument("--task")
     check.add_argument("--no-live", action="store_true", help="skip the tiny live claude call")
+    commands = sub.add_parser("commands")
+    commands.add_argument("--repo")
+    commands.add_argument("--set-build")
+    commands.add_argument("--set-test")
     args = parser.parse_args()
     handlers = {"route": cmd_route, "record": cmd_record, "stats": cmd_stats, "dashboard": cmd_dashboard,
-                "doctor": cmd_doctor}
+                "doctor": cmd_doctor, "commands": cmd_commands}
     handlers[args.cmd](args, load_config())
 
 

@@ -41,6 +41,7 @@ Scripts: `R="${CLAUDE_PLUGIN_ROOT}/scripts"`. Config: `~/.claude/plugins/data/mo
    e. FAIL before round 2: fix the confirmed items (or re-route with `route.py route "<plan>" --escalate`), then repeat b with the next round.
    f. Setup failures (sign-in, quota, permission denials, missing CLI) are never scored: the pipeline resets the worktree and
       retries once on the size's fallback target. If both fail, nothing is scored; tell the user what to fix.
+   `python "$R/route.py" commands [--repo <repo>] [--set-build CMD] [--set-test CMD]` shows or sets a repo's remembered build/test commands; plans without a `- Build:` line use them.
 6. Pre-flight only: `python "$R/route.py" doctor --repo <repo> --base <ref> [--task <task>]`.
 7. Reporting: `python "$R/route.py" stats` (scores per size/model/work, avg minutes/tokens, planner calibration) and
    `python "$R/route.py" dashboard` (writes a local HTML file and prints its path; open it in the browser).

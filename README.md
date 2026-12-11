@@ -97,6 +97,7 @@ python plugins/model-router/scripts/quick.py "<task>" [--size M] [--done "..."] 
 python plugins/model-router/scripts/route.py route .plans/<task>.md
 python plugins/model-router/scripts/review.py .plans/<task>.md --base main --round 0
 python plugins/model-router/scripts/route.py stats
+python plugins/model-router/scripts/route.py commands --repo . [--set-build CMD] [--set-test CMD]
 python plugins/model-router/scripts/route.py doctor --repo . --base main --task <task>
 ```
 
@@ -139,6 +140,8 @@ Default routes:
   worktree and retries once on the fallback target, so a broken environment never lowers a model's score.
 
 ## Configuration
+
+`~/.claude/plugins/data/model-router/repos.json` remembers each repo's build and test commands (detected from project files, saved once a build passes the review gate); plans without a `- Build:` line and quick tasks use them. Show or set them with `route.py commands`.
 
 `~/.claude/plugins/data/model-router/routing.json` overrides the plugin defaults key by key:
 
