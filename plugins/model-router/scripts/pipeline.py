@@ -396,7 +396,8 @@ def main():
     info = plan_info(worktree_plan.read_text(encoding="utf-8-sig"))
     add_recalled_learnings(repo, worktree_plan, info["tags"])
     add_memory_decisions(repo, worktree_plan, info["tags"])
-    tips.append_to_plan(worktree_plan, repo.name, routed["target"]["model"], cfg["tips"]["maxPerRun"])
+    # Same parsed model id that review.py saves tips under
+    tips.append_to_plan(worktree_plan, repo.name, info["model"], cfg["tips"]["maxPerRun"])
     approach = f"route {routed['size']} ({'; '.join(routed['reasons'])})"
     prompt = cfg["pipeline"]["prompt"].format(plan=f".plans/{plan.name}")
     print(f"worktree: {worktree} (branch {branch})")

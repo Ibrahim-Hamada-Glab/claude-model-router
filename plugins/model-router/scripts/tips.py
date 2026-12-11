@@ -66,10 +66,15 @@ def save(repo_name, model, task, tips):
                           "task": task, "tip": tip})
     if not fresh:
         return 0
-    TIPS.parent.mkdir(parents=True, exist_ok=True)
-    with TIPS.open("a", encoding="utf-8", newline="") as f:
-        for record in fresh:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    try:
+        TIPS.parent.mkdir(parents=True, exist_ok=True)
+        with TIPS.open("a", encoding="utf-8", newline="") as f:
+            for record in fresh:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError as error:
+        # Tips are best-effort: a locked or full data folder must not stop the review
+        print(f"warning: cannot write {TIPS}: {error}", file=sys.stderr)
+        return 0
     return len(fresh)
 
 
