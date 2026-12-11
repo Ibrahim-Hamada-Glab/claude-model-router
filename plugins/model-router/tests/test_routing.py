@@ -507,10 +507,6 @@ class TipsTests(unittest.TestCase):
         self.assertIn("- avoid x", text)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 FIX_CFG = {**CFG, "tips": {"maxPerRun": 8}, "pipeline": {"branchPrefix": "ai/", "timeoutSeconds": 5, "prompt": "do {plan}",
                                "fixPrompt": "fix {plan} per {report}"}}
 
@@ -615,10 +611,6 @@ class FixRoundTests(unittest.TestCase):
         self.assertEqual([0], reviews)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class NotifyTests(unittest.TestCase):
     ON = {"notify": {"enabled": True}}
 
@@ -674,10 +666,6 @@ class NotifyTests(unittest.TestCase):
         sent.assert_not_called()
         sent, _ = self.run_main(mock.Mock(return_value=("PASS", "branch ai/b")), ["b.md", "--base", "main"])
         self.assertEqual(("model-router: b PASS", "branch ai/b"), sent.call_args.args[:2])
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class RepoCommandsTests(unittest.TestCase):
@@ -787,16 +775,13 @@ class RepoCommandsTests(unittest.TestCase):
         plan = self.repo / "plan.md"
         plan.write_text("# Plan\n\n## Effort\n- Size: S\n", encoding="utf-8")
         repo_commands.remember("app", "build", "make all")
-        with mock.patch.object(review, "build_gate", return_value={"verdict": "BUILD_FAIL"}) as gate:
+        with mock.patch.object(review, "load_config", return_value={}), \
+                mock.patch.object(review, "build_gate", return_value={"verdict": "BUILD_FAIL"}) as gate:
             review.run_review(plan, "main", 0)
         self.assertEqual("make all", gate.call_args.args[1]["build"])
         with mock.patch.object(review, "run_build", return_value=(True, "")):
             self.assertIsNone(review.build_gate(plan, {"build": "make all2"}, self.repo, "main", 0, {}, "app"))
         self.assertEqual("make all2", repo_commands.load()["app"]["build"])
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 def completed(code=0, out=""):
@@ -955,10 +940,6 @@ class PrTests(unittest.TestCase):
         self.assertIn("origin ai/t", out)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestGateTests(unittest.TestCase):
     CFG = {"gates": {"testTimeoutSeconds": 5}}
 
@@ -1033,10 +1014,6 @@ class TestGateTests(unittest.TestCase):
 
     def test_pipeline_fix_loop_handles_test_fail(self):
         self.assertIn('"TEST_FAIL"', inspect.getsource(pipeline.run))
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class FindingFixTests(unittest.TestCase):
@@ -1349,6 +1326,7 @@ class ContainerTests(unittest.TestCase):
             warnings = route.check_agy(self.CONTAINER_CFG)
         self.assertEqual(1, len(warnings))
         self.assertIn("agy container unavailable:", warnings[0])
+
 
 if __name__ == "__main__":
     unittest.main()
