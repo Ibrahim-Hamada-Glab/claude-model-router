@@ -13,11 +13,21 @@
   },
   "notify": { "enabled": true },
   "gates": { "testTimeoutSeconds": 1800 },
+  "container": {
+    "enabled": true,
+    "image": "model-router-agy:latest",
+    "authVolume": "model-router-agy-auth",
+    "agyInstall": "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+    "cpus": "4",
+    "memory": "8g"
+  },
   "pipeline": {
     "branchPrefix": "ai/",
     "timeoutSeconds": 3600,
     "prompt": "Implement {plan} exactly. Build before every commit. Commit your work on the current branch; do not push.",
-    "fixPrompt": "The independent review of {plan} failed. Read {report}: fix the failing build or tests it shows, or every item under Confirmed and every NOT MET checklist item; change nothing else. Build before every commit. Commit your work on the current branch; do not push."
+    "fixPrompt": "The independent review of {plan} failed. Read {report}: fix the failing build or tests it shows, or every item under Confirmed and every NOT MET checklist item; change nothing else. Build before every commit. Commit your work on the current branch; do not push.",
+    "containerPrompt": "Implement {plan} exactly. Build and run the tests before you finish. Do not run any git command; the pipeline commits your changes.",
+    "containerFixPrompt": "The independent review of {plan} failed. Read {report}: fix the failing build or tests it shows, or every item under Confirmed and every NOT MET checklist item; change nothing else. Build and run the tests before you finish. Do not run any git command; the pipeline commits your changes."
   },
   "reviewers": {
     "claude": { "model": "opus" },

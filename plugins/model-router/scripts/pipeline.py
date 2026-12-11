@@ -22,6 +22,7 @@ import threading
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import container  # noqa: E402
 import tips  # noqa: E402
 from notify import notify  # noqa: E402
 from review import MAX_FIX_ROUNDS, git, run_review  # noqa: E402
@@ -160,6 +161,33 @@ def implementer_argv(cfg, target, prompt):
     argv = [part.format(model=target["model"], prompt=prompt) for part in cfg["headless"][target["cli"]]]
     found = shutil.which(os.environ.get(f"{argv[0].upper()}_BIN", argv[0]))
     return [found, *argv[1:]] if found else None
+
+
+def container_enabled(cfg):
+    return bool((cfg.get("container") or {}).get("enabled"))
+
+
+def agy_container_argv(cfg, target, prompt, worktree, name):
+    raw = [part.format(model=target["model"], prompt=prompt) for part in cfg["headless"]["agy"]]
+    return container.wrap_argv(cfg, raw, worktree, name)
+
+
+def run_agy_container(cfg, target, worktree, task, round_number, prompt, label, commit_message):
+    """Run agy inside the Docker container, always stopping the container and committing edits on the host.
+    Returns (run_dict, None), or (None, unavailable_reason) when Docker/image/auth volume is not ready."""
+    reason = container.docker_status(cfg)
+    if reason:
+        return None, reason
+    name = container.container_name(task, round_number)
+    argv = agy_container_argv(cfg, target, prompt, worktree, name)
+    print(f"{label}: " + " ".join(argv))
+    try:
+        run = run_implementer(cfg, argv, worktree)
+    finally:
+        container.stop(name)
+    if not run["timeout"]:
+        container.commit_all(worktree, commit_message)
+    return run, None
 
 
 def step_line(step):
@@ -371,15 +399,44 @@ def escalated_target(cfg, worktree_plan, current, forced):
 
 def fix_round(cfg, worktree, worktree_plan, target, round_number, base):
     """One headless fix run by target, then a new review; None (after saying why) when the round cannot continue."""
-    report = f".plans/{worktree_plan.stem}.review.md"
-    prompt = cfg["pipeline"]["fixPrompt"].format(plan=f".plans/{worktree_plan.name}", report=report)
-    argv = implementer_argv(cfg, target, prompt)
-    if not argv:
-        print(f"fix round {round_number} stopped: {target['cli']} CLI not installed")
-        return None
+    task = worktree_plan.stem
+    plan_rel = f".plans/{worktree_plan.name}"
+    report = f".plans/{task}.review.md"
     head = git(["rev-parse", "HEAD"], worktree).strip()
-    print(f"fix round {round_number}: " + " ".join(argv))
-    run = run_implementer(cfg, argv, worktree, claude_env() if target["cli"] == "claude" else None)
+    use_container = target["cli"] == "agy" and container_enabled(cfg)
+    run = None
+    if use_container:
+        try_host_first = not container.host_auto_denied()
+        if try_host_first:
+            prompt = cfg["pipeline"]["fixPrompt"].format(plan=plan_rel, report=report)
+            argv = implementer_argv(cfg, target, prompt)
+            if argv:
+                print(f"fix round {round_number}: " + " ".join(argv))
+                run = run_implementer(cfg, argv, worktree)
+                if not run["timeout"]:
+                    commits = int(git(["rev-list", "--count", f"{head}..HEAD"], worktree).strip())
+                    if setup_failure(run, commits) in container.AUTO_DENIAL_REASONS:
+                        print(f"fix round {round_number}: agy host --mode auto denied ({last_line(run)}); "
+                              "remembering and retrying in container")
+                        container.remember_host_auto_denied()
+                        reset_worktree(worktree, head)
+                        run = None
+        if run is None:
+            c_prompt = cfg["pipeline"]["containerFixPrompt"].format(plan=plan_rel, report=report)
+            commit_msg = f"{task}: fix round {round_number} by agy/{target['model']} (container)"
+            run, unavailable = run_agy_container(cfg, target, worktree, task, round_number,
+                                                 c_prompt, f"fix round {round_number}", commit_msg)
+            if unavailable:
+                print(f"fix round {round_number} stopped: agy container unavailable ({unavailable})")
+                return None
+    else:
+        prompt = cfg["pipeline"]["fixPrompt"].format(plan=plan_rel, report=report)
+        argv = implementer_argv(cfg, target, prompt)
+        if not argv:
+            print(f"fix round {round_number} stopped: {target['cli']} CLI not installed")
+            return None
+        print(f"fix round {round_number}: " + " ".join(argv))
+        run = run_implementer(cfg, argv, worktree, claude_env() if target["cli"] == "claude" else None)
     if run["timeout"]:
         print(f"fix round {round_number} timed out after {cfg['pipeline']['timeoutSeconds']}s")
         return None
@@ -411,6 +468,9 @@ def main():
     except SystemExit as stop:
         if isinstance(stop.code, str) and stop.code or isinstance(stop.code, int) and stop.code:
             notify(f"model-router: {task} STOPPED", str(stop.code).splitlines()[0], cfg)
+        raise
+    except (Exception, KeyboardInterrupt) as error:
+        notify(f"model-router: {task} STOPPED", f"{type(error).__name__}: {error}".splitlines()[0], cfg)
         raise
     if result:
         verdict, summary = result
@@ -457,7 +517,11 @@ def run(args, cfg):
     # A forced model is what the user asked for: never swap it for the fallback
     attempts = [routed["target"]] + ([fallback] if fallback != routed["target"] and not forced else [])
     if args.dry_run:
-        argv = implementer_argv(cfg, attempts[0], prompt)
+        if attempts[0]["cli"] == "agy" and container_enabled(cfg) and container.host_auto_denied():
+            c_prompt = cfg["pipeline"]["containerPrompt"].format(plan=f".plans/{plan.name}")
+            argv = agy_container_argv(cfg, attempts[0], c_prompt, worktree, container.container_name(task, 0))
+        else:
+            argv = implementer_argv(cfg, attempts[0], prompt)
         print("implementer: " + (" ".join(argv) if argv else f"{attempts[0]['cli']} not installed"))
         print("dry run: stopped before starting the model")
         return None
@@ -471,13 +535,39 @@ def run(args, cfg):
             info = plan_info(worktree_plan.read_text(encoding="utf-8-sig"))
             tips.append_to_plan(worktree_plan, tips_repo, info["model"], cfg["tips"]["maxPerRun"])
             print(f"retrying on fallback: {target['cli']} / {target['model']}")
-        argv = implementer_argv(cfg, target, prompt)
-        if not argv:
-            setup_problems.append(f"{target['cli']}: CLI not installed")
-            continue
-        print("implementer: " + " ".join(argv))
-        # Only claude needs the clean sign-in environment; other CLIs keep their own
-        run = run_implementer(cfg, argv, worktree, claude_env() if target["cli"] == "claude" else None)
+        use_container = target["cli"] == "agy" and container_enabled(cfg)
+        run = None
+        if use_container:
+            if not container.host_auto_denied():
+                argv = implementer_argv(cfg, target, prompt)
+                if argv:
+                    print("implementer: " + " ".join(argv))
+                    run = run_implementer(cfg, argv, worktree)
+                    if not run["timeout"]:
+                        commits = int(git(["rev-list", "--count", f"{args.base}..HEAD"], worktree).strip())
+                        if setup_failure(run, commits) in container.AUTO_DENIAL_REASONS:
+                            print(f"agy host --mode auto denied ({last_line(run)}); "
+                                  "remembering and retrying in container")
+                            container.remember_host_auto_denied()
+                            reset_worktree(worktree, args.base)
+                            run = None
+            if run is None:
+                c_prompt = cfg["pipeline"]["containerPrompt"].format(plan=f".plans/{plan.name}")
+                commit_msg = f"{task}: implemented by agy/{target['model']} (container)"
+                run, unavailable = run_agy_container(cfg, target, worktree, task, 0,
+                                                     c_prompt, "implementer", commit_msg)
+                if unavailable:
+                    setup_problems.append(f"agy / {target['model']}: container unavailable ({unavailable})")
+                    print(f"setup failure, not scored: {setup_problems[-1]}")
+                    continue
+        else:
+            argv = implementer_argv(cfg, target, prompt)
+            if not argv:
+                setup_problems.append(f"{target['cli']}: CLI not installed")
+                continue
+            print("implementer: " + " ".join(argv))
+            # Only claude needs the clean sign-in environment; other CLIs keep their own
+            run = run_implementer(cfg, argv, worktree, claude_env() if target["cli"] == "claude" else None)
         if run["timeout"]:
             print(record_score(worktree_plan, "fail", 0, 0, cfg))
             record_learning(repo, info, "failure", "none", f"{target['model']} timed out after "

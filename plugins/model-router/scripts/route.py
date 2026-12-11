@@ -6,6 +6,8 @@ Usage:
   route.py stats                             scores per size/model/work, time/tokens, planner calibration
   route.py dashboard                         write dashboard.html to the data folder
   route.py doctor [--repo R --base REF --task T] [--no-live]   pre-flight checks (exit 1 on errors)
+  route.py container build                   build the Docker image for headless agy runs
+  route.py agy-login                         print the one-time container sign-in command
 
 Config and scores live in ~/.claude/plugins/data/model-router/. routing.json there overrides the plugin's
 defaults key by key (copied on first run).
@@ -504,13 +506,24 @@ def check_claude(live):
 
 def check_agy(cfg):
     """Warnings only: without agy the router falls back to Claude Code."""
+    warnings = []
     if not shutil.which("agy"):
-        return ["agy CLI not found: agy targets will be skipped (Claude Code fallback)"]
-    pools = quota_remaining(cfg)
-    if not pools:
-        return ["agy usage returned no quota (not signed in?): agy targets will be skipped"]
-    low = [f"{pool} {pct:.0f}%" for pool, pct in pools.items() if pct < cfg["quota"]["minRemainingPct"]]
-    return [f"agy quota below {cfg['quota']['minRemainingPct']}%: {', '.join(low)} (falls back)"] if low else []
+        warnings.append("agy CLI not found: agy targets will be skipped (Claude Code fallback)")
+    else:
+        pools = quota_remaining(cfg)
+        if not pools:
+            warnings.append("agy usage returned no quota (not signed in?): agy targets will be skipped")
+        else:
+            low = [f"{pool} {pct:.0f}%" for pool, pct in pools.items() if pct < cfg["quota"]["minRemainingPct"]]
+            if low:
+                warnings.append(f"agy quota below {cfg['quota']['minRemainingPct']}%: {', '.join(low)} (falls back)")
+    if (cfg.get("container") or {}).get("enabled"):
+        import container
+        reason = container.docker_status(cfg)
+        if reason:
+            warnings.append(f"agy container unavailable: {reason} "
+                            "(agy runs fall back to Claude; run 'route.py container build' / 'route.py agy-login')")
+    return warnings
 
 
 def check_git(cfg, repo, base, task):
@@ -578,9 +591,13 @@ def cmd_commands(args, cfg):
     top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, cwd=folder)
     repo = Path(top.stdout.strip()) if top.returncode == 0 and top.stdout.strip() else folder
     name = repo_name(repo / "x") or repo.name
-    if args.set_build or args.set_test:
-        repo_commands.remember(name, "build", args.set_build)
-        repo_commands.remember(name, "test", args.set_test)
+    for kind, value in (("build", args.set_build), ("test", args.set_test)):
+        if value is None:
+            continue
+        if value.strip():
+            repo_commands.remember(name, kind, value)
+        else:
+            repo_commands.forget(name, kind)  # --set-build "" clears the remembered command
     stored = repo_commands.remembered(name)
     detected = repo_commands.detect(repo)
     print(f"repo: {name}")
@@ -591,6 +608,20 @@ def cmd_commands(args, cfg):
             print(f"{kind}: {detected[kind]} (detected)")
         else:
             print(f"{kind}: none")
+
+
+def cmd_container(args, cfg):
+    settings = cfg["container"]
+    context_dir = Path(__file__).resolve().parents[1] / "container"
+    result = subprocess.run(["docker", "build", "-t", settings["image"],
+                             "--build-arg", f"AGY_INSTALL={settings['agyInstall']}", str(context_dir)])
+    if result.returncode != 0:
+        sys.exit(result.returncode)
+
+
+def cmd_agy_login(args, cfg):
+    import container
+    print(" ".join(container.login_command(cfg)))
 
 
 def main():
@@ -620,9 +651,14 @@ def main():
     commands.add_argument("--repo")
     commands.add_argument("--set-build")
     commands.add_argument("--set-test")
+    container_parser = sub.add_parser("container")
+    container_sub = container_parser.add_subparsers(dest="container_cmd", required=True)
+    container_sub.add_parser("build")
+    sub.add_parser("agy-login")
     args = parser.parse_args()
     handlers = {"route": cmd_route, "record": cmd_record, "stats": cmd_stats, "dashboard": cmd_dashboard,
-                "doctor": cmd_doctor, "commands": cmd_commands}
+                "doctor": cmd_doctor, "commands": cmd_commands, "container": cmd_container,
+                "agy-login": cmd_agy_login}
     handlers[args.cmd](args, load_config())
 
 

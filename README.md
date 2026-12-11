@@ -29,7 +29,7 @@ improves over time. A dashboard app shows where your quota goes and which model 
                                4. review    build gate -> test gate -> scope check -> reviewer from the OTHER model family -> verifier
                                5. score     result, fix rounds, confirmed bugs, time, tokens -> scores.jsonl
                                6. fix       on FAIL: up to 2 rounds (same model, then one size up), each re-reviewed
- you: merge the branch (manual "fix" / "escalate" only after the 2 automatic rounds)
+ you: optionally "pr <task>" for a draft PR, or merge the branch (manual "fix" / "escalate" only after the 2 automatic rounds)
 ```
 
 | Piece | What it does |
@@ -38,6 +38,8 @@ improves over time. A dashboard app shows where your quota goes and which model 
 | `review.py` | Build gate, test gate, free scope check, independent first-pass review, verifier pass, automatic scoring |
 | `tips.py` | Distills confirmed review findings into per-model, per-repo tips (`tips.jsonl`) added to later plans |
 | `pipeline.py` | Hands-off run: route, worktree, headless implementer, review, score, learning record |
+| `container.py` | Runs headless `agy` inside an isolated Docker container when host `agy --mode auto` is auto-denied; host commits edits |
+| `pr.py` | Pushes a pipeline branch and opens a draft GitHub PR (plan goal, review report, commit review) via `gh` |
 | `route-task` skill | Tells Claude when and how to run the scripts (`run`, `route`, `review`, `router stats`) |
 | `dashboard/` | .NET 10 API + Angular 22 app (Docker) with usage insights |
 
@@ -81,6 +83,7 @@ In a Claude Code session inside a git repo:
 | `plan it: <task>` | Claude writes `.plans/<task>.md` and stops for approval |
 | `approved` / `run <task>` | Full pipeline in the background; you get PASS/FAIL and the branch name |
 | `quick <task text>` | One-line task: writes `.plans/quick-<slug>.md` and runs the full pipeline (size S/M only) |
+| `pr <task>` | Push the branch and open a draft PR (GitHub only, needs `gh auth login`) |
 | `route <task>` | Only picks the model and prints the interactive command for you to run |
 | `review <task>` | Independent review of the current branch against the plan |
 | `fix them` / `escalate` | Another fix round, or re-route one size up |
@@ -94,13 +97,28 @@ Scripts can also be run directly:
 
 ```powershell
 python plugins/model-router/scripts/pipeline.py .plans/<task>.md --base main [--dry-run]
+python plugins/model-router/scripts/pr.py .plans/<task>.md --base main [--dry-run]
 python plugins/model-router/scripts/quick.py "<task>" [--size M] [--done "..."] [--dry-run]
 python plugins/model-router/scripts/route.py route .plans/<task>.md
 python plugins/model-router/scripts/review.py .plans/<task>.md --base main --round 0
 python plugins/model-router/scripts/route.py stats
-python plugins/model-router/scripts/route.py commands --repo . [--set-build CMD] [--set-test CMD]
+python plugins/model-router/scripts/route.py commands --repo . [--set-build CMD] [--set-test CMD] (an empty CMD clears it)
 python plugins/model-router/scripts/route.py doctor --repo . --base main --task <task>
+python plugins/model-router/scripts/route.py container build
+python plugins/model-router/scripts/route.py agy-login
 ```
+
+### Gemini in a container
+
+On hosts where `agy`'s native sandbox is unavailable (such as Windows 10), headless `agy --mode auto` auto-denies shell commands. The pipeline tries host `agy --mode auto` first once; on permission denial it remembers that for the current OS build + `agy` version and runs `agy` (first run and fix rounds) inside a Docker container with `--dangerously-skip-permissions`, `--cap-drop ALL` and `no-new-privileges`.
+
+One-time setup:
+
+1. Start Docker Desktop.
+2. Build the image: `python plugins/model-router/scripts/route.py container build`
+3. Print the interactive sign-in command and run it once in your own terminal: `python plugins/model-router/scripts/route.py agy-login`
+
+Only the task's worktree (`/work`) and the dedicated `model-router-agy-auth` volume (`/home/agent/.gemini`) are mounted — never your host home directory, `~/.ssh`, the Docker socket or the main repo's `.git`. The container has no git access; after `agy` finishes editing, building and testing, the host pipeline commits its changes.
 
 ## Routing rules
 
@@ -154,6 +172,7 @@ Default routes:
 | `candidates.<size>` | Extra models to explore and then compete on score |
 | `headless` / `clis` | Command templates for pipeline runs / interactive runs |
 | `notify` | A Windows toast appears when a pipeline run ends; disable with `"notify": {"enabled": false}` |
+| `container` | Isolated Docker runtime for `agy` (`enabled`, `image`, `authVolume`, `agyInstall`, `cpus`, `memory`) |
 | `reviewers` | First-pass reviewer models (`claude`, `agy`) |
 | `quota.minRemainingPct` | Quota threshold for agy pools (default 25) |
 | `scoring` | `minSamples`, `escalateBelow`, penalties, `halfLifeDays`, `exploreEvery` |
@@ -198,7 +217,7 @@ Open http://localhost:8086. See [learnings-dashboard/README.md](learnings-dashbo
 plugins/model-router/
   .claude-plugin/plugin.json
   routing.json                       default config
-  scripts/route.py | review.py | pipeline.py | quick.py | learn.py
+  scripts/route.py | review.py | pipeline.py | pr.py | quick.py | learn.py
   skills/handoff-plan/SKILL.md       writes .plans/<task>.md
   skills/route-task/SKILL.md         routes, runs and reviews it
 learnings-dashboard/                 .NET API + Angular app (Docker) for per-repo learnings

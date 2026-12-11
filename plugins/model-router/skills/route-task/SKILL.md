@@ -1,6 +1,6 @@
 ---
 name: route-task
-description: Use when the user says "route TASK", "run TASK", "pipeline TASK", "quick TASK TEXT", "which model should implement this", "router stats" or "router dashboard", or right after a handoff plan is approved. Picks the Antigravity (agy) or Claude Code model for .plans/TASK.md from its Effort size/work/tags, quota left and past review scores; can run the whole implement + independent cross-model review + scoring pipeline in a worktree.
+description: Use when the user says "route TASK", "run TASK", "pipeline TASK", "quick TASK TEXT", "which model should implement this", "router stats" or "router dashboard", "pr TASK" (push and open a draft GitHub PR), or right after a handoff plan is approved. Picks the Antigravity (agy) or Claude Code model for .plans/TASK.md from its Effort size/work/tags, quota left and past review scores; can run the whole implement + independent cross-model review + scoring pipeline in a worktree.
 ---
 
 # Route an approved plan to an implementer model
@@ -18,6 +18,8 @@ Scripts: `R="${CLAUDE_PLUGIN_ROOT}/scripts"`. Config: `~/.claude/plugins/data/mo
      (agy `--mode auto` / claude `--permission-mode auto`), appends confirmed past learnings (the bundled `scripts/learn.py recall`) and matching Claude memory decisions (project/feedback memories sharing a word with the repo name or tags, not already cited in the plan, max 1500 chars) to the worktree plan, records time + tokens, then runs the independent review, scores it and adds a learning record. If the review fails, the pipeline runs up to 2 fix rounds itself (round 1 by the same model, round 2 escalated one size up unless the target was forced or is already XL), re-reviewing after each, before reporting.
      Several plans can run in parallel (one worktree each). When done, relay the verdict in <=10 lines and say where the branch is.
      Merging stays with the user (follow your worktree rules, if any).
+     After relaying a PASS (never a FAIL), end with one question: open a draft PR for branch `<branch>`? On yes run `python "$R/pr.py" "<plan>" --base <Base ref>` and relay the PR URL. Never ask for an ADO work item or hours in this flow (GitHub only).
+   - **PR ("pr <task>")**: ask the same one question, then run `python "$R/pr.py" "<plan>" --base <Base ref>` (pushes the branch, opens a draft GitHub PR, needs `gh auth login`) and relay the URL.
    - **Manual ("route <task>")**: `python "$R/route.py" route "<plan>"`, then tell the user the routed model and the interactive command. Do not run it.
 3. Quick task (`quick <text>` / `route quick <text>`): when the user says `quick <text>` / `route quick <text>`, run in the
    background `python "$R/quick.py" "<text>" --done "<item>" ...` with 1-3 `--done` items written from the request; add
@@ -43,8 +45,9 @@ Scripts: `R="${CLAUDE_PLUGIN_ROOT}/scripts"`. Config: `~/.claude/plugins/data/mo
    e. Manual flow, for runs outside the pipeline (the pipeline does its own fix rounds). FAIL before round 2: fix the confirmed items (or re-route with `route.py route "<plan>" --escalate`), then repeat b with the next round.
    f. Setup failures (sign-in, quota, permission denials, missing CLI) are never scored: the pipeline resets the worktree and
       retries once on the size's fallback target. If both fail, nothing is scored; tell the user what to fix.
-   `python "$R/route.py" commands [--repo <repo>] [--set-build CMD] [--set-test CMD]` shows or sets a repo's remembered build/test commands; plans without a `- Build:` line use them.
+   `python "$R/route.py" commands [--repo <repo>] [--set-build CMD] [--set-test CMD] (an empty CMD clears it)` shows or sets a repo's remembered build/test commands; plans without a `- Build:` line use them.
 6. Pre-flight only: `python "$R/route.py" doctor --repo <repo> --base <ref> [--task <task>]`.
+   **Gemini in a container**: host `agy --mode auto` runs first; when it hits a permission denial (e.g. Windows 10 lacks `agy`'s sandbox), that machine state is remembered and `agy` implementer runs (first run and fix rounds) run with `--dangerously-skip-permissions` inside an isolated Docker container. One-time setup: start Docker Desktop, run `python "$R/route.py" container build`, then run the command printed by `python "$R/route.py" agy-login` in your own terminal. Only `<worktree>:/work` and `<authVolume>:/home/agent/.gemini` are mounted (never host home, `~/.ssh`, the Docker socket or the main repo `.git`), and the host pipeline commits `agy`'s edits.
 7. Reporting: `python "$R/route.py" stats` (scores per size/model/work, avg minutes/tokens, planner calibration) and
    `python "$R/route.py" dashboard` (writes a local HTML file and prints its path; open it in the browser).
    Full dashboard app: `docker compose up -d` in the `dashboard` folder of the claude-model-router repo, then http://localhost:8085.
