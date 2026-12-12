@@ -104,12 +104,28 @@ def routing_lines(info, score):
     return "\n".join(lines)
 
 
-def pr_body(plan_text, review_report, commit_review_text, info, sha7="", score=None):
+def followup_commits(worktree, base, report_file):
+    """Commits in base..HEAD made after the review report was written, in chronological order."""
+    if not report_file or not report_file.is_file():
+        return []
+    cutoff = int(report_file.stat().st_mtime)
+    out = git(["log", "--reverse", "--format=%ct\t%h\t%s", f"{base}..HEAD"], worktree)
+    lines = []
+    for row in out.splitlines():
+        parts = row.split("\t", 2)
+        if len(parts) == 3 and parts[0].isdigit() and int(parts[0]) > cutoff:
+            lines.append(f"- `{parts[1]}` {parts[2]}")
+    return lines
+
+
+def pr_body(plan_text, review_report, commit_review_text, info, sha7="", score=None, followups=None):
     parts = []
     goal = section(plan_text, "## Goal")
     if goal and goal.strip():
         parts.append(f"## Goal\n{goal.strip()}")
     parts.append(f"## Router review\n{review_summary(review_report)}")
+    if followups:
+        parts.append("## Follow-up commits (after review)\n" + "\n".join(followups))
     parts.append("## Commit review\n" + (commit_review_text or f"No commit review saved for {sha7}."))
     parts.append(f"## Routing\n{routing_lines(info, score)}")
     return "\n\n".join(parts)[:BODY_MAX]
@@ -151,7 +167,8 @@ def main():
     info = plan_info(plan_text)
     score = latest_score(plan_file.stem, info["model"], repo_name(plan_file))
     title = pr_title(plan_text, plan_file.stem)
-    body = pr_body(plan_text, report, commit_review(worktree), info, sha7, score)
+    followups = followup_commits(worktree, args.base, report_file)
+    body = pr_body(plan_text, report, commit_review(worktree), info, sha7, score, followups)
 
     push = ["git", "push", "-u", "origin", branch]
     create = ["gh", "pr", "create", "--draft", "--base", args.base, "--head", branch, "--title", title,
@@ -162,12 +179,16 @@ def main():
 
     git(push[1:], worktree)
     url = existing_pr_url(worktree, branch)
-    if url:
-        print(url)
-        return
     with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8", newline="") as handle:
         handle.write(body)
     try:
+        if url:
+            edit = ["gh", "pr", "edit", branch, "--body-file", handle.name]
+            result = subprocess.run(edit, capture_output=True, text=True, encoding="utf-8", cwd=worktree)
+            if result.returncode != 0:
+                sys.exit(f"gh pr edit failed: {result.stderr.strip()}")
+            print(url)
+            return
         create[-1] = handle.name
         result = subprocess.run(create, capture_output=True, text=True, encoding="utf-8", cwd=worktree)
     finally:

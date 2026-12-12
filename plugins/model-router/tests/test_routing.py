@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import json
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -472,6 +473,42 @@ def pid_alive(pid):
         return True
     except OSError:
         return False
+
+
+class ClaudeStreamTests(unittest.TestCase):
+    def test_tool_uses_print_and_result_event_is_the_data(self):
+        lines = [
+            json.dumps({"type": "system", "subtype": "init"}) + "\n",
+            json.dumps({"type": "assistant", "message": {"content": [
+                {"type": "text", "text": "looking"},
+                {"type": "tool_use", "name": "Bash", "input": {"command": "git status"}},
+                {"type": "tool_use", "name": "Edit", "input": {"file_path": "a.py", "old_string": "x"}}]}}) + "\n",
+            json.dumps({"type": "result", "result": "done", "usage": {"output_tokens": 7}}) + "\n",
+        ]
+        with mock.patch("builtins.print") as printed:
+            _, data = pipeline.read_output(lines)
+        shown = [call.args[0] for call in printed.call_args_list]
+        self.assertEqual(shown, ["  [implementer] Bash git status", "  [implementer] Edit a.py"])
+        self.assertEqual(data["result"], "done")
+        self.assertEqual(data["usage"]["output_tokens"], 7)
+
+    def test_event_stream_keeps_only_a_tail(self):
+        lines = [json.dumps({"type": "user", "n": i}) + "\n" for i in range(pipeline.STREAM_TAIL_LINES + 50)]
+        lines.append(json.dumps({"type": "result", "result": "done"}) + "\n")
+        stdout, data = pipeline.read_output(lines)
+        self.assertEqual(pipeline.STREAM_TAIL_LINES, len(stdout.splitlines()))
+        self.assertEqual("done", data["result"])
+
+    def test_pretty_printed_json_object_still_parses(self):
+        with mock.patch("builtins.print"):
+            _, data = pipeline.read_output(['{\n', '  "result": "ok"\n', '}\n'])
+        self.assertEqual("ok", data["result"])
+
+    def test_single_json_object_still_parses(self):
+        with mock.patch("builtins.print") as printed:
+            _, data = pipeline.read_output([json.dumps({"result": "ok"})])
+        printed.assert_not_called()
+        self.assertEqual(data["result"], "ok")
 
 
 class PluginVersionTests(unittest.TestCase):
@@ -1154,10 +1191,26 @@ class PrTests(unittest.TestCase):
             pr.main()
         return calls, [g for g in git_calls if g[0] == "push"], out.getvalue()
 
-    def test_existing_pr_creates_nothing(self):
+    def test_existing_pr_updates_body_and_creates_nothing(self):
         calls, _, out = self.run_main("https://github.com/o/r/pull/1")
         self.assertIn("https://github.com/o/r/pull/1", out)
         self.assertFalse([c for c in calls if c[:3] == ["gh", "pr", "create"]])
+        edit = [c for c in calls if c[:3] == ["gh", "pr", "edit"]]
+        self.assertEqual(1, len(edit))
+        self.assertIn("--body-file", edit[0])
+
+    def test_followup_commits_after_review_appear_in_pr_body(self):
+        report_file = self.root / "t.review.md"
+        report_file.write_text(REPORT, encoding="utf-8")
+        os.utime(report_file, (1000, 1000))
+        log_out = "900\tabc1234\tinitial impl\n1000\tdef5678\tat review time\n1200\t74e831d\tfix medium bug\n"
+        with mock.patch.object(pr, "git", return_value=log_out):
+            followups = pr.followup_commits(self.root, "master", report_file)
+        self.assertEqual(["- `74e831d` fix medium bug"], followups)
+        body = pr.pr_body(PLAN, REPORT, None, INFO_PR, "74e831d", "0.9", followups)
+        self.assertIn("## Follow-up commits (after review)\n- `74e831d` fix medium bug", body)
+        body_none = pr.pr_body(PLAN, REPORT, None, INFO_PR, "74e831d", "0.9", [])
+        self.assertNotIn("## Follow-up commits (after review)", body_none)
 
     def test_new_pr_is_created_as_draft(self):
         calls, pushes, out = self.run_main(None)
