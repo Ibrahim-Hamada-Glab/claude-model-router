@@ -172,6 +172,13 @@ Default routes:
   It checks the Done checklist, missing work, scope drift, ignored reuse and defects, with read-only access to the
   repo and its sibling repos.
 - **Verifier**: a headless Claude tries to disprove each finding against the real code; only confirmed findings count.
+- **Reviewer models per size**: `reviewers.claude.firstPassBySize` / `verifierBySize` pick the Claude model by routed
+  size (default: Sonnet first pass for S/M, Sonnet verifier for S, Opus otherwise).
+- **Review diff**: files matching `reviewDiffExclude` (lock files, designer/snapshot/minified files) are left out of the
+  reviewer's diff and listed in the scope note; scope checks and diff size still count them. If nothing else changed,
+  the full diff is used.
+- **Review tokens**: the Claude tokens a review spends are recorded as `review_tokens`; `route.py stats` and the
+  dashboard show "Claude review tokens" and "Net saved" (estimated saved tokens minus review tokens).
 - **Tips**: confirmed findings are distilled (Haiku) into 1-3 general one-line tips that later runs of that model in
   that repo receive at the end of their plan.
 - **Bug-fix round**: a PASS with confirmed High/Medium bugs gets one automatic fix round by the same model, then a full re-review that is not scored again (the first PASS is the score).
@@ -193,9 +200,10 @@ Default routes:
 | `headless` / `clis` | Command templates for pipeline runs / interactive runs |
 | `notify` | A Windows toast appears when a pipeline run ends; disable with `"notify": {"enabled": false}` |
 | `container` | Isolated Docker runtime for `agy` (`enabled`, `image`, `authVolume`, `agyInstall`, `cpus`, `memory`) |
-| `reviewers` | First-pass reviewer models (`claude`, `agy`) |
+| `reviewers` | First-pass reviewer models (`claude` with `firstPassBySize` / `verifierBySize`, `agy`) |
+| `reviewDiffExclude` | Git pathspec globs left out of the reviewer's diff (lock/generated files) |
 | `quota.minRemainingPct` | Quota threshold for agy pools (default 25) |
-| `learner` | Contextual LinUCB learner (`enabled`, `alpha`, `ridge`, `prior`); set `"enabled": false` for legacy fixed rules |
+| `learner` | Contextual LinUCB learner (`enabled`, `alpha`, `ridge`, `prior`, `minScores`: scores needed before it runs, default 30); set `"enabled": false` for legacy fixed rules |
 | `scoring` | `minSamples`, `escalateBelow`, penalties, `halfLifeDays`, `exploreEvery` (legacy mode) |
 | `sizeFileLimits` | Files per size, used by planner calibration |
 | `pipeline` | Branch prefix, timeout, implementer and fix-round prompts |

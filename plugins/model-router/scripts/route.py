@@ -341,7 +341,11 @@ def select_target(cfg, info, level, reasons, kinds, repo=None, dial=None):
     sizes = cfg["sizes"]
     pools = quota_remaining(cfg)
     records = routing_records(load_scores())
-    learned = bool((cfg.get("learner") or {}).get("enabled", False))
+    learner_cfg = cfg.get("learner") or {}
+    min_scores = learner_cfg.get("minScores", 30)
+    learned = bool(learner_cfg.get("enabled", False)) and len(records) >= min_scores
+    if learner_cfg.get("enabled", False) and not learned:
+        reasons.append(f"learner off: {len(records)} of {min_scores} scores")
     if learned:
         import learner
     while True:
@@ -551,10 +555,13 @@ def claude_tokens_saved(records):
             "claude_avg": claude_avg_by_size.get(sz),
         }
 
+    review_tokens = sum(float(r.get("review_tokens") or 0) for r in records)
     total_tasks = len(records)
     offload_pct = (offloaded_passed / total_tasks * 100.0) if total_tasks > 0 else None
     return {
         "saved_tokens": saved_tokens,
+        "review_tokens": review_tokens,
+        "net_saved_tokens": saved_tokens - review_tokens,
         "offloaded_passed": offloaded_passed,
         "offloaded_total": len(offloaded_records),
         "claude_tokens": claude_tokens_sum,
@@ -592,6 +599,8 @@ def cmd_stats(args, cfg):
     print(f"offloaded passed: {savings['offloaded_passed']} / {savings['total_tasks']}{pct_str}"
           f" (offloaded total: {savings['offloaded_total']})")
     print(f"estimated Claude tokens saved: {savings['saved_tokens']:,.0f}")
+    print(f"Claude review tokens: {savings['review_tokens']:,.0f}")
+    print(f"Net saved: {savings['net_saved_tokens']:,.0f}")
     print(f"Claude tokens spent: {savings['claude_tokens']:,.0f} ({savings['claude_tasks']} tasks)")
     if savings["offloaded_passed"] > 0:
         for sz, info in savings["by_size"].items():
@@ -636,6 +645,8 @@ def cmd_dashboard(args, cfg):
         f"Offloaded passed: <strong>{savings['offloaded_passed']} / {savings['total_tasks']}</strong>{pct_str} "
         f"({savings['offloaded_total']} offloaded total) &middot; "
         f"Estimated Claude tokens saved: <strong>{savings['saved_tokens']:,.0f}</strong> &middot; "
+        f"Claude review tokens: <strong>{savings['review_tokens']:,.0f}</strong> &middot; "
+        f"Net saved: <strong>{savings['net_saved_tokens']:,.0f}</strong> &middot; "
         f"Claude tokens spent: <strong>{savings['claude_tokens']:,.0f}</strong> ({savings['claude_tasks']} tasks)</p>"
     )
     savings_table = table(

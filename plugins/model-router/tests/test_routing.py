@@ -100,7 +100,7 @@ class TargetSelectionTests(unittest.TestCase):
 
 LEARNER_CFG = {
     **CFG,
-    "learner": {"enabled": True, "alpha": 0.35, "ridge": 1.0, "prior": 0.75},
+    "learner": {"enabled": True, "alpha": 0.35, "ridge": 1.0, "prior": 0.75, "minScores": 0},
 }
 
 
@@ -296,7 +296,7 @@ class LearnerTests(unittest.TestCase):
             with mock.patch.object(route, "DATA", Path(tmp)), \
                     mock.patch.object(route, "CONFIG", Path(tmp) / "routing.json"):
                 default_cfg = route.load_config()
-        self.assertEqual({"enabled": True, "alpha": 0.35, "ridge": 1.0, "prior": 0.75}, default_cfg["learner"])
+        self.assertEqual({"enabled": True, "alpha": 0.35, "ridge": 1.0, "prior": 0.75, "minScores": 30}, default_cfg["learner"])
 
         forced = [score("gemini", 0.0, kind="forced"), score("gemini", 0.0, kind="exploring+forced")]
         pred = learner.predict(forced, "gemini", "M", INFO, "app", LEARNER_CFG)
@@ -732,11 +732,11 @@ class TipsTests(unittest.TestCase):
             self.assertEqual(["a"], tips.load("repo", "m1", 8))
 
     def test_distill_parses_dashed_lines(self):
-        with mock.patch.object(review, "run_claude", return_value="- a\n- b\nnoise\n- " + "x" * 300):
+        with mock.patch.object(review, "run_claude", return_value=("- a\n- b\nnoise\n- " + "x" * 300, None)):
             self.assertEqual(["a", "b"], tips.distill("finding", Path("."), self.CFG))
 
     def test_distill_none_and_failure(self):
-        with mock.patch.object(review, "run_claude", return_value="NONE"):
+        with mock.patch.object(review, "run_claude", return_value=("NONE", None)):
             self.assertEqual([], tips.distill("finding", Path("."), self.CFG))
         with mock.patch.object(review, "run_claude", side_effect=SystemExit("boom")),                 mock.patch("sys.stderr", new=io.StringIO()) as err:
             self.assertEqual([], tips.distill("finding", Path("."), self.CFG))
@@ -2069,8 +2069,8 @@ class ReviewQualityTests(unittest.TestCase):
                 with mock.patch.object(review, "git", return_value="x"), \
                         mock.patch.object(review, "load_config", return_value={"reviewers": {"claude": {"model": "m"}}}), \
                         mock.patch.object(review, "diff_size", return_value=(1, 1)), \
-                        mock.patch.object(review, "first_pass", return_value=("r", "claude")), \
-                        mock.patch.object(review, "run_claude", return_value=verified), \
+                        mock.patch.object(review, "first_pass", return_value=("r", "claude", 10)), \
+                        mock.patch.object(review, "run_claude", return_value=(verified, 5)), \
                         mock.patch.object(review, "record_score") as record, \
                         contextlib.redirect_stdout(io.StringIO()):
                     result = review.run_review(plan, "master", 3, score=False)
@@ -2106,7 +2106,7 @@ class ReviewQualityTests(unittest.TestCase):
             with mock.patch.object(review, "git", return_value="x"), \
                     mock.patch.object(review, "load_config", return_value={"reviewers": {"claude": {"model": "opus"}}}), \
                     mock.patch.object(review, "diff_size", return_value=(1, 1)), \
-                    mock.patch.object(review, "first_pass", return_value=(clean, "agy / m")), \
+                    mock.patch.object(review, "first_pass", return_value=(clean, "agy / m", None)), \
                     mock.patch.object(review, "run_claude") as verifier, \
                     mock.patch.object(review, "record_score", return_value="scored") as record, \
                     contextlib.redirect_stdout(io.StringIO()):
@@ -2485,7 +2485,7 @@ class DialAndSavingsTests(unittest.TestCase):
     def test_learned_mode_weighs_cost_and_keeps_escalation_quality_only(self):
         learned_cfg = {
             **self.DIAL_CFG,
-            "learner": {"enabled": True, "alpha": 0.35, "ridge": 1.0, "prior": 0.75},
+            "learner": {"enabled": True, "alpha": 0.35, "ridge": 1.0, "prior": 0.75, "minScores": 0},
         }
         info = {"work": "feature", "tags": ["dotnet"], "files": 4.0}
         # gemini (cost 0.15) scores 0.80, sonnet (cost 0.75) scores 0.88 (same sample count -> equal std)
@@ -2733,6 +2733,176 @@ class DialAndSavingsTests(unittest.TestCase):
             self.assertIn("<h2>Claude savings &amp; dial</h2>", html_txt)
             self.assertIn("balanced", html_txt)
             self.assertIn("30,000", html_txt)
+
+
+class TokenSavingsTests(unittest.TestCase):
+    REVIEWERS = {"reviewers": {"claude": {"model": "opus", "firstPassBySize": {"S": "sonnet", "M": "sonnet"},
+                                          "verifierBySize": {"S": "sonnet"}}}}
+
+    @staticmethod
+    def completed(stdout, returncode=0):
+        return subprocess.CompletedProcess([], returncode, stdout=stdout, stderr="err")
+
+    def run_claude_with(self, stdout, returncode=0):
+        with mock.patch.object(review.subprocess, "run", return_value=self.completed(stdout, returncode)), \
+                mock.patch.object(review, "executable", return_value="claude"), \
+                mock.patch.object(review, "claude_env", return_value={}):
+            return review.run_claude("p", Path("."), "m")
+
+    def test_run_claude_parses_text_and_tokens(self):
+        usage = {"input_tokens": 10, "output_tokens": 5, "cache_creation_input_tokens": 3, "cache_read_input_tokens": 2}
+        self.assertEqual(("ok", 20), self.run_claude_with(json.dumps({"result": " ok ", "usage": usage})))
+
+    def test_run_claude_without_usage_has_no_tokens(self):
+        self.assertEqual(("ok", None), self.run_claude_with(json.dumps({"result": "ok"})))
+
+    def test_run_claude_exits_on_bad_json_error_flag_or_exit_code(self):
+        for stdout, code in (("not json", 0), (json.dumps({"result": "boom", "is_error": True}), 0),
+                             (json.dumps({"result": "ok"}), 1)):
+            with self.assertRaises(SystemExit):
+                self.run_claude_with(stdout, code)
+
+    def test_reviewer_model_by_size(self):
+        pick = lambda role, size: review.reviewer_model(self.REVIEWERS, role, size)  # noqa: E731
+        self.assertEqual(("sonnet", "sonnet"), (pick("firstPass", "S"), pick("verifier", "S")))
+        self.assertEqual(("sonnet", "opus"), (pick("firstPass", "M"), pick("verifier", "M")))
+        for size in ("L", "XL", None):
+            self.assertEqual(("opus", "opus"), (pick("firstPass", size), pick("verifier", size)))
+        self.assertEqual("opus", review.reviewer_model({"reviewers": {"claude": {"model": "opus"}}}, "firstPass", "S"))
+
+    def test_first_pass_uses_sized_model_and_returns_tokens(self):
+        info = {"routed_size": "S", "model": "gemini"}
+        cfg = {"reviewers": {**self.REVIEWERS["reviewers"], "agy": {"model": "g"}}}
+        with mock.patch.object(review, "run_claude", return_value=("r", 7)) as run:
+            self.assertEqual(("r", "claude / sonnet", 7),
+                             review.first_pass("p", Path("."), Path("plan.md"), info, cfg))
+        self.assertEqual("sonnet", run.call_args.args[2])
+
+    def run_review_tokens(self, first, verifier_result):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = Path(tmp) / "t.md"
+            plan.write_text("# t\n\n## Effort\n- Size: S\n\n## Routing\n- Routed size: S\n- CLI: claude\n- Model: m\n",
+                            encoding="utf-8")
+            with mock.patch.object(review, "git", return_value="x"), \
+                    mock.patch.object(review, "load_config", return_value=self.REVIEWERS), \
+                    mock.patch.object(review, "diff_size", return_value=(1, 1)), \
+                    mock.patch.object(review, "first_pass", return_value=first), \
+                    mock.patch.object(review, "run_claude", return_value=verifier_result) as verifier, \
+                    mock.patch.object(review, "record_score", return_value="scored") as record, \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                review.run_review(plan, "master", 0)
+        return record.call_args.args[-1], verifier, out.getvalue()
+
+    def test_review_tokens_sum_first_pass_and_verifier(self):
+        verified = "## Checklist\nok\n## Confirmed\nNone.\n\nVERDICT: PASS; BUGS: 0"
+        stats, verifier, out = self.run_review_tokens(("## Findings\n1. High a.py:1 x\n", "claude / sonnet", 10),
+                                                      (verified, 5))
+        self.assertEqual(15, stats["review_tokens"])
+        self.assertEqual("sonnet", verifier.call_args.args[2])
+        self.assertIn("review tokens (claude): 15", out)
+
+    def test_review_tokens_none_for_agy_and_clean_first_pass(self):
+        clean = "## Checklist\n1. MET — ok\n\n## Findings\nNo issues found.\n"
+        stats, verifier, _ = self.run_review_tokens((clean, "agy / m", None), ("", None))
+        verifier.assert_not_called()
+        self.assertIsNone(stats["review_tokens"])
+        stats, _, _ = self.run_review_tokens((clean, "claude / sonnet", 9), ("", None))
+        self.assertEqual(9, stats["review_tokens"])
+
+    def test_agy_first_pass_counts_only_verifier_tokens(self):
+        verified = "## Checklist\nok\n## Confirmed\nNone.\n\nVERDICT: PASS; BUGS: 0"
+        stats, _, _ = self.run_review_tokens(("## Findings\n1. High a.py:1 x\n", "agy / m", None), (verified, 4))
+        self.assertEqual(4, stats["review_tokens"])
+
+    def test_savings_include_review_tokens_and_net(self):
+        records = [{"cli": "claude", "size": "M", "tokens": 1000, "result": "pass", "review_tokens": 50},
+                   {"cli": "agy", "size": "M", "result": "pass", "review_tokens": 100},
+                   {"cli": "agy", "size": "M", "result": "pass"}]
+        savings = route.claude_tokens_saved(records)
+        self.assertEqual(150, savings["review_tokens"])
+        self.assertEqual(2000 - 150, savings["net_saved_tokens"])
+
+    def test_review_diff_excludes_lock_files_but_scope_still_sees_them(self):
+        cfg = {"reviewDiffExclude": ["**/package-lock.json"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            run = lambda *a: subprocess.run(["git", *a], cwd=repo, check=True, capture_output=True)  # noqa: E731
+            run("init", "-q"); run("config", "user.email", "t@t"); run("config", "user.name", "t")
+            (repo / "a.py").write_text("1\n"); run("add", "."); run("commit", "-qm", "base")
+            run("tag", "base")
+            (repo / "a.py").write_text("2\n"); (repo / "package-lock.json").write_text("{}\n")
+            run("add", "."); run("commit", "-qm", "work")
+            diff, excluded = review.review_diff("base", repo, cfg)
+            self.assertIn("a.py", diff)
+            self.assertNotIn("package-lock.json", diff)
+            self.assertEqual(["package-lock.json"], excluded)
+            self.assertEqual(2, review.diff_size("base", repo)[0])
+            (repo / "package-lock.json").write_text("{\"a\":1}\n"); run("commit", "-qam", "lock only")
+            run("tag", "base2", "HEAD")
+            (repo / "package-lock.json").write_text("{\"a\":2}\n"); run("commit", "-qam", "lock only 2")
+            diff, excluded = review.review_diff("base2", repo, cfg)
+            self.assertIn("package-lock.json", diff)
+            self.assertEqual([], excluded)
+
+    def test_scope_note_lists_excluded_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = Path(tmp) / "t.md"
+            plan.write_text("# t\n\n## Effort\n- Size: S\n\n## Routing\n- CLI: claude\n- Model: m\n", encoding="utf-8")
+            seen = {}
+            def fake_first_pass(prompt, *args):
+                seen["prompt"] = prompt
+                return "## Checklist\n1. MET\n\n## Findings\nNo issues found.\n", "agy / m", None
+            with mock.patch.object(review, "git", return_value="x"), \
+                    mock.patch.object(review, "review_diff", return_value=("DIFF", ["yarn.lock", "a.Designer.cs"])), \
+                    mock.patch.object(review, "load_config", return_value=self.REVIEWERS), \
+                    mock.patch.object(review, "diff_size", return_value=(3, 9)), \
+                    mock.patch.object(review, "first_pass", side_effect=fake_first_pass), \
+                    mock.patch.object(review, "record_score", return_value="scored"), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                review.run_review(plan, "master", 0)
+        self.assertIn("Not shown in the diff (lock/generated files): yarn.lock, a.Designer.cs", seen["prompt"])
+
+    def test_implementer_env_disables_hooks(self):
+        self.assertEqual({"CLAUDE_CODE_REVIEW_ACTIVE": "1", "MODEL_ROUTER_HEADLESS": "1"}, pipeline.HEADLESS_ENV)
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_OAUTH_TOKEN": "t"}, clear=True):
+            env = route.claude_env(**pipeline.HEADLESS_ENV)
+        self.assertEqual("1", env["MODEL_ROUTER_HEADLESS"])
+        self.assertEqual("1", env["CLAUDE_CODE_REVIEW_ACTIVE"])
+
+    def test_stop_hook_is_silent_when_headless(self):
+        import learn
+        with tempfile.TemporaryDirectory() as tmp:
+            transcript = Path(tmp) / "t.jsonl"
+            entries = [{"type": "user", "message": {"content": "do it"}},
+                       {"type": "assistant", "message": {"content": [
+                           {"type": "tool_use", "name": "Edit", "input": {"file_path": "/repo/src/a.py"}}]}}]
+            transcript.write_text("\n".join(json.dumps(e) for e in entries), encoding="utf-8")
+            payload = json.dumps({"transcript_path": str(transcript)})
+            outputs = {}
+            for headless in (False, True):
+                env = {"MODEL_ROUTER_HEADLESS": "1"} if headless else {}
+                with mock.patch.dict(os.environ, env), mock.patch("sys.stdin", io.StringIO(payload)), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    if not headless:
+                        os.environ.pop("MODEL_ROUTER_HEADLESS", None)
+                    learn.cmd_stop_hook(None)
+                outputs[headless] = out.getvalue()
+        self.assertIn("block", outputs[False])
+        self.assertEqual("", outputs[True])
+
+    def test_learner_needs_min_scores(self):
+        text = "## Effort\n- Size: M\n- Risk: low\n- Work: feature\n- Tags: a\n"
+        cfg = {**LEARNER_CFG, "learner": {**LEARNER_CFG["learner"], "minScores": 30}}
+        for count, learned in ((29, False), (30, True)):
+            records = [{"model": "gemini", "size": "M", "score": 0.9, "date": TODAY, "cli": "agy", "result": "pass"}
+                       for _ in range(count)]
+            reasons = []
+            with mock.patch.object(route, "quota_remaining", return_value={"Gemini": 80}), \
+                    mock.patch.object(route, "load_scores", return_value=records), \
+                    mock.patch.object(route, "date", FixedDate), \
+                    mock.patch.object(learner, "date", FixedDate):
+                route.select_target(cfg, route.plan_info(text), 1, reasons, [], repo="app")
+            self.assertEqual(not learned, "learner off: %d of 30 scores" % count in reasons)
 
 
 if __name__ == "__main__":

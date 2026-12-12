@@ -27,6 +27,8 @@ import container  # noqa: E402
 import tips  # noqa: E402
 from notify import notify  # noqa: E402
 from review import MAX_FIX_ROUNDS, git, run_review  # noqa: E402
+# The user's post-commit review hook and the plugin's learn.py stop hook must do nothing inside implementer runs
+HEADLESS_ENV = {"CLAUDE_CODE_REVIEW_ACTIVE": "1", "MODEL_ROUTER_HEADLESS": "1"}
 from route import LEARNINGS_HEADER, claude_env, doctor, load_config, parse_target, plan_info, record_score, repo_name, route_plan, set_routing_fields  # noqa: E402
 
 PLANS_EXCLUDE = ".plans/"
@@ -462,7 +464,7 @@ def fix_round(cfg, worktree, worktree_plan, target, round_number, base, kind="fa
             print(f"{label} {round_number} stopped: {target['cli']} CLI not installed")
             return None
         print(f"{label} {round_number}: " + " ".join(argv))
-        run = run_implementer(cfg, argv, worktree, claude_env() if target["cli"] == "claude" else None)
+        run = run_implementer(cfg, argv, worktree, claude_env(**HEADLESS_ENV) if target["cli"] == "claude" else None)
     if run["timeout"]:
         print(f"{label} {round_number} timed out after {cfg['pipeline']['timeoutSeconds']}s")
         return None
@@ -596,7 +598,7 @@ def run(args, cfg):
                 continue
             print("implementer: " + " ".join(argv))
             # Only claude needs the clean sign-in environment; other CLIs keep their own
-            run = run_implementer(cfg, argv, worktree, claude_env() if target["cli"] == "claude" else None)
+            run = run_implementer(cfg, argv, worktree, claude_env(**HEADLESS_ENV) if target["cli"] == "claude" else None)
         if run["timeout"]:
             print(record_score(worktree_plan, "fail", 0, 0, cfg))
             record_learning(repo, info, "failure", "none", f"{target['model']} timed out after "

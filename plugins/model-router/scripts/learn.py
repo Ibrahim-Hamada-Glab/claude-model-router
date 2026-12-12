@@ -284,6 +284,8 @@ def tool_uses(entries):
 
 
 def cmd_stop_hook(_):
+    if os.environ.get("MODEL_ROUTER_HEADLESS"):
+        return
     try:
         data = json.load(sys.stdin)
         if data.get("stop_hook_active"):

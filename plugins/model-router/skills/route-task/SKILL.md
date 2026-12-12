@@ -30,19 +30,7 @@ Scripts: `R="${CLAUDE_PLUGIN_ROOT}/scripts"`. Config: `~/.claude/plugins/data/mo
    background `python "$R/quick.py" "<text>" --done "<item>" ...` with 1-3 `--done` items written from the request; add
    `--size M` only for 3-5 files. Never use it for debugging, investigations or anything needing back-and-forth; never for
    L/XL (write a handoff plan instead). Relay the result like a pipeline run.
-4. Routing logic (for explaining results): risk high bumps one size. A size's models are its `routes` plus `candidates`
-   with enough quota (25% in `agy usage`; Claude has no pool). The quality/cost `dial` (`quality` = `0.0`, `balanced` = `0.25`
-   default, `save` = `0.5`, or `0.0`-`1.0` via `dial.mode`, `route.py dial`, or `--dial`) sets `cost_weight`; each target's
-   effective cost combines its `cost` (else `defaultCostByCli`) with `(100 - remainingPct) / 100 * quotaWeight`. By default
-   (`learner.enabled: true`), a pure-Python contextual LinUCB learner (`learner.py`) fits time-decayed (60-day half-life)
-   ridge regression per model over size, work type, tag overlap, repo match, and file count, picking the highest utility
-   (`ucb - cost_weight * cost` where `ucb = mean + alpha * std`, config order breaks ties). It explores where uncertainty is
-   high (`route_kind: exploring`) and stops exploring models proven weak; if every available model at the size has
-   `>= minSamples` (3) scores and the best raw predicted mean is below `escalateBelow` (0.6), the task escalates one size up
-   (trying any unscored model at that size first). Setting `"learner": {"enabled": false}` restores legacy fixed rules
-   (explore every 5th task with <3 scores, else highest `avg - cost_weight * cost` on size+work+tag -> size+work -> size,
-   keeping raw `avg` for escalation). `--target <cli>:<model>` (route.py route / pipeline.py) skips all of this:
-   the run is scored with route kind `forced`, shown in stats, but never used to pick or skip a model; pipeline uses no fallback.
+4. Routing logic: only when the user asks why a model was picked, read routing-logic.md in this skill's folder.
 5. Review ("review <task>", or after a manual run):
    a. `review.py` runs the plan's `- Build:` command first (or the first backticked build command in the plan). A failed build
       is a fix round (BUILD_FAIL, no review tokens spent): fix it, then review again with the next round.
@@ -52,8 +40,9 @@ Scripts: `R="${CLAUDE_PLUGIN_ROOT}/scripts"`. Config: `~/.claude/plugins/data/mo
       tell the user to fix the base, then re-run the review.
    b. In the background: `python "$R/review.py" "<plan>" --base <Base ref> --round <fix rounds done, 0 first>`.
       Free scope pre-check, then a first-pass reviewer from the other model family than the implementer (Gemini via read-only
-      `agy --mode plan` for Claude-written code, Claude Opus otherwise; Claude if Gemini quota is low), then a Claude verifier
-      that tries to disprove each finding. Report: `.plans/<task>.review.md`.
+      `agy --mode plan` for Claude-written code, Claude otherwise; Claude if Gemini quota is low), then a Claude verifier
+      that tries to disprove each finding. Claude models come from `reviewers.claude.firstPassBySize` / `verifierBySize`
+      (Sonnet for S/M first pass, Sonnet verifier for S, Opus otherwise). Report: `.plans/<task>.review.md`.
    c. Relay only the verified result (scope flags, Checklist NOT MET, Confirmed findings), <=10 lines. Do not re-review it yourself.
    d. The script records the score itself on PASS, or on FAIL at round 2. Do not call `record` by hand.
    e. Manual flow, for runs outside the pipeline (the pipeline does its own fix rounds). FAIL before round 2: fix the confirmed items (or re-route with `route.py route "<plan>" --escalate`), then repeat b with the next round.
@@ -69,9 +58,7 @@ Scripts: `R="${CLAUDE_PLUGIN_ROOT}/scripts"`. Config: `~/.claude/plugins/data/mo
 8. Manual score only when the review script could not run:
    `python "$R/route.py" record "<plan>" --result pass|fail --rounds N --bugs N [--files N --lines N]`.
    Score = 1 - 0.25 per fix round - 0.1 per confirmed bug (fail = 0).
-9. Trying another model: add it to `candidates.<size>` (or `routes.<size>`) in the data-folder routing.json; it is explored
-   until it has 3 scores, then competes on score, e.g.
-   `{"cli": "agy", "model": "gemini-4-neon-high", "pool": "Gemini Models"}`.
+9. Trying another model: see routing-logic.md.
 
 ## Effort rubric
 - **S**: 1-2 files, boilerplate/CRUD/rename/docs following an existing pattern.

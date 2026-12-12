@@ -152,6 +152,20 @@ def out_of_plan(changed, planned):
     return [c for c in changed if not c.startswith(".plans/") and not matches(c)]
 
 
+def review_diff(base, repo, cfg):
+    """Diff for the reviewer without lock/generated files, and the files left out.
+    Falls back to the full diff when the excludes would leave nothing."""
+    scope = [f"{base}...HEAD", "--", ".", ":(exclude).plans"]
+    excludes = [f":(exclude,glob){pattern}" for pattern in cfg.get("reviewDiffExclude", [])]
+    diff = git(["diff", "--stat", "--patch", *scope, *excludes], repo)
+    if not excludes:
+        return diff, []
+    if not diff.strip():
+        return git(["diff", "--stat", "--patch", *scope], repo), []
+    shown = set(git(["diff", "--name-only", *scope, *excludes], repo).split())
+    return diff, [name for name in git(["diff", "--name-only", *scope], repo).split() if name not in shown]
+
+
 def diff_size(base, repo):
     files = lines = 0
     for row in git(["diff", "--numstat", f"{base}...HEAD"], repo).splitlines():
@@ -166,16 +180,43 @@ def diff_size(base, repo):
 
 # ---------- reviewers ----------
 
+def claude_usage_tokens(usage):
+    """Total tokens from a claude -p JSON usage block (same formula as pipeline.run_implementer); None if absent."""
+    if not usage:
+        return None
+    keys = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+    return sum(usage.get(key) or 0 for key in keys) or None
+
+
+def sum_tokens(*counts):
+    known = [c for c in counts if c is not None]
+    return sum(known) if known else None
+
+
+def reviewer_model(cfg, role, size):
+    """Claude model for a review role ("firstPass" or "verifier") at a routed size; falls back to the default model."""
+    claude = cfg["reviewers"]["claude"]
+    return claude.get(role + "BySize", {}).get(size) or claude["model"]
+
+
 def run_claude(prompt, repo, model):
-    args = ["-p", "--model", model, "--allowedTools", READ_ONLY_TOOLS, "--disallowedTools", WRITE_TOOLS,
+    """Headless read-only Claude; returns (text, tokens)."""
+    args = ["-p", "--model", model, "--output-format", "json", "--allowedTools", READ_ONLY_TOOLS, "--disallowedTools", WRITE_TOOLS,
             "--add-dir", str(repo.parent)]
     env = claude_env(CLAUDE_CODE_REVIEW_ACTIVE="1")
     result = subprocess.run([executable("claude"), *args], input=prompt, capture_output=True, text=True,
                             encoding="utf-8", timeout=TIMEOUT_SECONDS, env=env, cwd=repo)
-    output = result.stdout.strip()
-    if result.returncode != 0 or not output:
-        sys.exit(f"claude review failed (exit {result.returncode}): {result.stderr.strip()[:500]}")
-    return output
+    failure = f"claude review failed (exit {result.returncode}): {result.stderr.strip()[:500]}"
+    if result.returncode != 0:
+        sys.exit(failure)
+    try:
+        data = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        sys.exit(failure)
+    text = str(data.get("result") or "").strip()
+    if data.get("is_error") or not text:
+        sys.exit(f"claude review failed (exit {result.returncode}): {text[:500] or result.stderr.strip()[:500]}")
+    return text, claude_usage_tokens(data.get("usage"))
 
 
 def run_agy(prompt, repo, model, plan):
@@ -202,14 +243,15 @@ def run_agy(prompt, repo, model, plan):
 
 
 def first_pass(prompt, repo, plan, info, cfg):
-    """Reviewer from the other model family than the implementer."""
-    claude_model = cfg["reviewers"]["claude"]["model"]
+    """Reviewer from the other model family than the implementer; returns (review, reviewer label, claude tokens)."""
+    claude_model = reviewer_model(cfg, "firstPass", info["routed_size"])
     agy = cfg["reviewers"]["agy"]
     if (info["model"] or "").lower().startswith("claude") and pool_ok(agy, quota_remaining(cfg), cfg):
         review = run_agy(prompt, repo, agy["model"], plan)
         if review:
-            return review, f"agy / {agy['model']}"
-    return run_claude(prompt, repo, claude_model), f"claude / {claude_model}"
+            return review, f"agy / {agy['model']}", None
+    review, tokens = run_claude(prompt, repo, claude_model)
+    return review, f"claude / {claude_model}", tokens
 
 
 def run_build(command, repo, timeout=BUILD_TIMEOUT_SECONDS):
@@ -448,7 +490,7 @@ def run_review(plan, base, round_number, score=True):
     repo = Path(git(["rev-parse", "--show-toplevel"], plan.parent).strip())
     plan_text = plan.read_text(encoding="utf-8-sig")
     info = plan_info(plan_text)
-    diff = git(["diff", "--stat", "--patch", f"{base}...HEAD", "--", ".", ":(exclude).plans"], repo)
+    diff, excluded = review_diff(base, repo, cfg)
     if not diff.strip():
         sys.exit(f"no changes between {base} and HEAD")
     original = original_plan_info(plan, repo)
@@ -478,18 +520,21 @@ def run_review(plan, base, round_number, score=True):
         scope_violations = len(extra)
         scope = ("Files changed outside the plan's Files list: " + ", ".join(extra)) if extra \
             else "Scope pre-check: every changed file is listed in the plan."
+    if excluded:
+        scope += "\nNot shown in the diff (lock/generated files): " + ", ".join(excluded)
     files, lines = diff_size(base, repo)
 
     spec = (f"Approved plan:\n{plan_text}\n\n{scope}\n\nDiff ({base}...HEAD):\n{diff}")
-    review, reviewer = first_pass(REVIEW_PROMPT + "\n" + spec, repo, plan, info, cfg)
+    review, reviewer, review_tokens = first_pass(REVIEW_PROMPT + "\n" + spec, repo, plan, info, cfg)
+    verifier_tokens = None
     if clean_first_pass(review) and not scope_violations:
         checklist = (section(review, "## Checklist") or "").strip()
         verifier_label = "skipped (clean first pass)"
         verified = f"## Checklist\n{checklist}\n\n## Confirmed\nNone.\n\nVERDICT: PASS; BUGS: 0"
     else:
-        verifier_model = cfg["reviewers"]["claude"]["model"]
+        verifier_model = reviewer_model(cfg, "verifier", info["routed_size"])
         verifier_label = f"claude / {verifier_model}"
-        verified = run_claude(VERIFY_PROMPT + "\n" + spec + "\n\nReviewer report:\n" + review, repo, verifier_model)
+        verified, verifier_tokens = run_claude(VERIFY_PROMPT + "\n" + spec + "\n\nReviewer report:\n" + review, repo, verifier_model)
 
     report_path = plan.with_name(plan.stem + ".review.md")
     report_path.write_text(
@@ -498,7 +543,9 @@ def run_review(plan, base, round_number, score=True):
         f"Verifier: {verifier_label} | Diff: {files} files, {lines} lines\n\n{scope}\n\n{verified}\n\n"
         f"<details><summary>First-pass review ({reviewer})</summary>\n\n{review}\n\n</details>\n",
         encoding="utf-8", newline="")
-    print(f"{scope}\nReviewer: {reviewer}; verifier: {verifier_label}\n\n{verified}\n\nreport: {report_path}")
+    total_tokens = sum_tokens(review_tokens, verifier_tokens)
+    print(f"{scope}\nReviewer: {reviewer}; verifier: {verifier_label}\n"
+          f"review tokens (claude): {total_tokens if total_tokens is not None else 'n/a'}\n\n{verified}\n\nreport: {report_path}")
 
     match = VERDICT_RE.search(verified)
     if not match:
@@ -508,7 +555,7 @@ def run_review(plan, base, round_number, score=True):
     stats = {"reviewer": reviewer,
              "first_pass_findings": 0 if "No issues found" in findings else len(FINDING_RE.findall(findings)),
              "rejected": len(ITEM_RE.findall(section(verified, "## Rejected") or "")),
-             "scope_violations": scope_violations,
+             "scope_violations": scope_violations, "review_tokens": total_tokens,
              "checklist_not_met": (section(verified, "## Checklist") or "").upper().count("NOT MET")}
     if not score:
         print("re-review after bug-fix round; not scored")

@@ -27,7 +27,7 @@ def distill(confirmed, repo, cfg):
     settings = cfg["tips"]
     prompt = DISTILL_PROMPT.format(limit=settings["maxPerReview"]) + confirmed
     try:
-        answer = review.run_claude(prompt, repo, settings["model"])
+        answer, _ = review.run_claude(prompt, repo, settings["model"])
     except (SystemExit, subprocess.SubprocessError, OSError) as error:
         print(f"warning: tip distillation failed: {error}", file=sys.stderr)
         return []
