@@ -367,7 +367,7 @@ def original_plan_info(plan, repo):
     return plan_info(original.read_text(encoding="utf-8-sig"))
 
 
-def build_gate(plan, info, repo, base, round_number, cfg, name):
+def build_gate(plan, info, repo, base, round_number, cfg, name, score=True):
     """None when the build passes (or the plan names no build); otherwise a BUILD_FAIL result.
     A failed build counts as a fix round; it is scored only when no rounds are left."""
     if not info["build"]:
@@ -386,7 +386,9 @@ def build_gate(plan, info, repo, base, round_number, cfg, name):
         f"# Review of {plan.name} (round {round_number})\n\nBuild failed: `{info['build']}`\n\n"
         f"```\n{output}\n```\n", encoding="utf-8", newline="")
     print(output)
-    if round_number >= MAX_FIX_ROUNDS and info["model"]:
+    if not score:
+        print("re-review after bug-fix round; not scored")
+    elif round_number >= MAX_FIX_ROUNDS and info["model"]:
         print(record_score(plan, "fail", round_number, 0, cfg, files, lines,
                            {"reviewer": "build", "checklist_not_met": 1}))
     else:
@@ -395,7 +397,7 @@ def build_gate(plan, info, repo, base, round_number, cfg, name):
             "first_confirmed": f"build failed: {info['build']}"}
 
 
-def test_gate(plan, info, repo, base, round_number, cfg, name):
+def test_gate(plan, info, repo, base, round_number, cfg, name, score=True):
     """None when the tests pass (or no test command is known); otherwise a TEST_FAIL result.
     Runs after a passing build; a failure is a fix round, scored only when no rounds are left."""
     command = info["test"] or repo_commands.get(name, repo)["test"]
@@ -415,7 +417,9 @@ def test_gate(plan, info, repo, base, round_number, cfg, name):
         f"# Review of {plan.name} (round {round_number})\n\nTests failed: `{command}`\n\n"
         f"```\n{output}\n```\n", encoding="utf-8", newline="")
     print(output)
-    if round_number >= MAX_FIX_ROUNDS and info["model"]:
+    if not score:
+        print("re-review after bug-fix round; not scored")
+    elif round_number >= MAX_FIX_ROUNDS and info["model"]:
         print(record_score(plan, "fail", round_number, 0, cfg, files, lines,
                            {"reviewer": "test", "checklist_not_met": 1}))
     else:
@@ -445,10 +449,10 @@ def run_review(plan, base, round_number, score=True):
         info["build"] = repo_commands.get(name, repo)["build"]
         if info["build"]:
             print(f"build command from repo memory: {info['build']}")
-    build_failure = build_gate(plan, info, repo, base, round_number, cfg, name)
+    build_failure = build_gate(plan, info, repo, base, round_number, cfg, name, score=score)
     if build_failure:
         return build_failure
-    test_failure = test_gate(plan, info, repo, base, round_number, cfg, name)
+    test_failure = test_gate(plan, info, repo, base, round_number, cfg, name, score=score)
     if test_failure:
         return test_failure
     if len(diff) > MAX_DIFF_CHARS:
