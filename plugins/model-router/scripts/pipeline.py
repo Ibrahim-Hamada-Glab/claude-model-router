@@ -144,8 +144,27 @@ def add_memory_decisions(repo, plan, tags):
                     f"unless the plan says otherwise:\n\n{''.join(lines)}")
 
 
-def record_learning(repo, info, outcome, worked, failed, approach):
+# Every implementer prompt ends with this, so what the model worked out mid-run reaches the run's learning record
+LEARNED_ASK = (" End your final message with one line starting 'Learned:' and one concrete thing a later task in this"
+               " repo should know (a command, a trap, a pattern), or 'Learned: none'.")
+LEARNED_RE = re.compile(r"^\W*learned\W*:\s*(.+?)\s*$", re.I | re.M)
+
+
+def pipeline_prompt(cfg, key, **values):
+    return cfg["pipeline"][key].format(**values) + LEARNED_ASK
+
+
+def learned_line(response):
+    """The last 'Learned:' line of an implementer's final message, or None (missing or 'none')."""
+    found = LEARNED_RE.findall(response or "")
+    note = found[-1].strip(" *`.") if found else ""
+    return None if not note or note.lower() == "none" else note
+
+
+def record_learning(repo, info, outcome, worked, failed, approach, learned=None):
     summary = f"{info['planned_size']} {info['work'] or 'task'} plan implemented by {info['model']} via pipeline"
+    if learned:  # the implementer's own lesson is the reusable part; the run facts move to the approach
+        summary, approach = learned, f"{summary}; {approach}"
     tags = ",".join([*info["tags"], "model-router"])
     print(learn("add", str(repo), "--type", WORK_TO_TYPE.get(info["work"], "feature"),
                 "--summary", summary[:FIELD_LIMIT], "--approach", approach[:FIELD_LIMIT], "--outcome", outcome,
@@ -448,7 +467,7 @@ def fix_round(cfg, worktree, worktree_plan, target, round_number, base, kind="fa
     if use_container:
         try_host_first = not container.host_auto_denied()
         if try_host_first:
-            prompt = cfg["pipeline"][prompt_key].format(plan=plan_rel, report=report)
+            prompt = pipeline_prompt(cfg, prompt_key, plan=plan_rel, report=report)
             argv = implementer_argv(cfg, target, prompt)
             if argv:
                 print(f"{label} {round_number}: " + " ".join(argv))
@@ -462,7 +481,7 @@ def fix_round(cfg, worktree, worktree_plan, target, round_number, base, kind="fa
                         reset_worktree(worktree, head)
                         run = None
         if run is None:
-            c_prompt = cfg["pipeline"][container_key].format(plan=plan_rel, report=report)
+            c_prompt = pipeline_prompt(cfg, container_key, plan=plan_rel, report=report)
             commit_msg = f"{task}: {label} {round_number} by agy/{target['model']} (container)"
             run, unavailable = run_agy_container(cfg, target, worktree, task, round_number,
                                                  c_prompt, f"{label} {round_number}", commit_msg)
@@ -470,7 +489,7 @@ def fix_round(cfg, worktree, worktree_plan, target, round_number, base, kind="fa
                 print(f"{label} {round_number} stopped: agy container unavailable ({unavailable})")
                 return None
     else:
-        prompt = cfg["pipeline"][prompt_key].format(plan=plan_rel, report=report)
+        prompt = pipeline_prompt(cfg, prompt_key, plan=plan_rel, report=report)
         argv = implementer_argv(cfg, target, prompt)
         if not argv:
             print(f"{label} {round_number} stopped: {target['cli']} CLI not installed")
@@ -578,7 +597,7 @@ def run(args, cfg):
     tips_repo = repo_name(plan) or repo.name
     tips.append_to_plan(worktree_plan, tips_repo, info["model"], cfg["tips"]["maxPerRun"])
     approach = f"route {routed['size']} ({'; '.join(routed['reasons'])})"
-    prompt = cfg["pipeline"]["prompt"].format(plan=f".plans/{plan.name}")
+    prompt = pipeline_prompt(cfg, "prompt", plan=f".plans/{plan.name}")
     print(f"worktree: {worktree} (branch {branch})")
 
     fallback = cfg["routes"][routed["size"]][-1]
@@ -586,7 +605,7 @@ def run(args, cfg):
     attempts = [routed["target"]] + ([fallback] if fallback != routed["target"] and not forced else [])
     if args.dry_run:
         if attempts[0]["cli"] == "agy" and container_enabled(cfg) and container.host_auto_denied():
-            c_prompt = cfg["pipeline"]["containerPrompt"].format(plan=f".plans/{plan.name}")
+            c_prompt = pipeline_prompt(cfg, "containerPrompt", plan=f".plans/{plan.name}")
             argv = agy_container_argv(cfg, attempts[0], c_prompt, worktree, container.container_name(task, 0))
         else:
             argv = implementer_argv(cfg, attempts[0], prompt)
@@ -620,7 +639,7 @@ def run(args, cfg):
                             reset_worktree(worktree, args.base)
                             run = None
             if run is None:
-                c_prompt = cfg["pipeline"]["containerPrompt"].format(plan=f".plans/{plan.name}")
+                c_prompt = pipeline_prompt(cfg, "containerPrompt", plan=f".plans/{plan.name}")
                 commit_msg = f"{task}: implemented by agy/{target['model']} (container)"
                 run, unavailable = run_agy_container(cfg, target, worktree, task, 0,
                                                      c_prompt, "implementer", commit_msg)
@@ -695,7 +714,7 @@ def run(args, cfg):
         repo, info, "success" if passed_clean else "partial" if verdict == "PASS" else "failure",
         f"{info['model']} passed independent review ({review['reviewer']}); "
         f"{review['files']} files, {review['lines']} lines" if verdict == "PASS" else "none",
-        review["first_confirmed"] or "none", approach)
+        review["first_confirmed"] or "none", approach, learned_line(run["response"]))
     print(f"\npipeline done: {verdict} after {round_number} fix rounds{', bug-fix round' if bug_fix else ''}. Work is on branch {branch} in {worktree}; merge it when you are happy.")
     return verdict, f"branch {branch}, {round_number} fix rounds" + (", bug-fix round" if bug_fix else "")
 

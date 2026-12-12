@@ -2115,6 +2115,30 @@ class BaselineTests(unittest.TestCase):
         learning.assert_not_called()
 
 
+class LearnedLineTests(unittest.TestCase):
+    def test_last_learned_line_is_taken(self):
+        text = "Done.\nLearned: old\n\n**Learned:** run `dotnet test --no-build` after the build step.\n"
+        self.assertEqual("run `dotnet test --no-build` after the build step", pipeline.learned_line(text))
+
+    def test_none_or_missing_gives_nothing(self):
+        for text in ("Learned: none", "Learned: None.", "all done", "", None):
+            self.assertIsNone(pipeline.learned_line(text))
+
+    def test_every_prompt_asks_for_the_line(self):
+        cfg = route.load_config()
+        for key in ("prompt", "fixPrompt", "bugFixPrompt", "containerPrompt", "containerFixPrompt",
+                    "containerBugFixPrompt"):
+            self.assertTrue(pipeline.pipeline_prompt(cfg, key, plan="p", report="r").endswith(pipeline.LEARNED_ASK))
+
+    def test_learned_note_becomes_the_record_summary(self):
+        info = {"planned_size": "M", "work": "feature", "model": "m", "tags": ["x"]}
+        with mock.patch.object(pipeline, "learn", return_value="ok") as learn:
+            pipeline.record_learning(Path("."), info, "success", "w", "none", "route M", "tests need X")
+        argv = learn.call_args.args
+        self.assertEqual("tests need X", argv[argv.index("--summary") + 1])
+        self.assertIn("route M", argv[argv.index("--approach") + 1])
+
+
 class LeanSessionTests(unittest.TestCase):
     def test_review_session_has_only_read_tools_and_no_mcp_or_skills(self):
         done = subprocess.CompletedProcess([], 0, stdout=json.dumps({"result": "ok", "usage": {}}), stderr="")
