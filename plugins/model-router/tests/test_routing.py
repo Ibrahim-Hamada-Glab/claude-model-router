@@ -3046,6 +3046,41 @@ class RunStatusTests(unittest.TestCase):
 
         self.assertEqual("FAIL", route.wait_for_run("r--t", self.SINCE, sleep=appear)["status"])
 
+    def test_old_verdict_inside_the_slack_is_ignored(self):
+        # An earlier run started 1 minute before wait and already stopped; the new run then starts
+        route.write_run_status("r--t", status="STOPPED", pid=1, started="2026-12-12T09:59:00")
+
+        def new_run(_):
+            route.write_run_status("r--t", status="PASS", pid=2, started="2026-12-12T10:00:30")
+
+        self.assertEqual(("PASS", 2), tuple(route.wait_for_run("r--t", self.SINCE, sleep=new_run)[k]
+                                            for k in ("status", "pid")))
+
+    def test_run_seen_running_before_wait_counts_when_it_ends(self):
+        route.write_run_status("r--t", status=route.RUNNING, pid=os.getpid(), started="2026-12-12T09:59:30")
+
+        def finish(_):
+            route.write_run_status("r--t", status="FAIL")
+
+        self.assertEqual("FAIL", route.wait_for_run("r--t", self.SINCE, sleep=finish)["status"])
+
+    def test_pipeline_and_wait_build_the_same_key(self):
+        repo = Path(self.tmp.name) / "app"
+        (repo / ".plans").mkdir(parents=True)
+        for name in ("app", None):
+            with mock.patch.object(route, "repo_name", return_value=name):
+                self.assertEqual(route.run_key_for_plan(repo / ".plans" / "t.md"), route.run_key_for_repo(repo, "t"))
+
+    def test_key_without_git_uses_the_folder_name(self):
+        with mock.patch.object(route, "repo_name", side_effect=FileNotFoundError("git")):
+            self.assertEqual("app--t", route.run_key_for_repo(Path(self.tmp.name) / "app", "t"))
+
+    def test_wait_on_a_missing_folder_exits_cleanly(self):
+        args = mock.Mock(task="t", repo=str(Path(self.tmp.name) / "missing"))
+        with self.assertRaises(SystemExit) as ctx:
+            route.cmd_wait(args, {})
+        self.assertIn("is not a folder", str(ctx.exception.code))
+
     def test_wait_gives_up_when_no_run_starts(self):
         ticks = iter(range(0, 10_000, 100))
         with self.assertRaises(SystemExit):

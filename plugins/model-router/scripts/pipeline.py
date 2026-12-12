@@ -494,10 +494,7 @@ def main():
 
     cfg = load_config()
     task = Path(args.plan).stem
-    try:
-        key = run_key_for_plan(args.plan)
-    except OSError:  # git missing: still give wait a file to read
-        key = f"unknown--{task}"
+    key = run_key_for_plan(args.plan)
     set_status(key, task=task, plan=str(Path(args.plan).resolve()), pid=os.getpid(), status=RUNNING,
                started=datetime.now().isoformat(timespec="seconds"), result=None, ended=None)
     try:

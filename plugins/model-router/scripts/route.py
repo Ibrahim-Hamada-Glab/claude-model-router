@@ -943,9 +943,21 @@ def run_key(repo, task):
     return f"{repo}--{task}"
 
 
+def run_key_for_repo(repo, task):
+    """Key the pipeline and 'wait' both build: main repo name from git (worktrees and subfolders resolve to it),
+    else the folder name when git is missing or the folder is not a repository."""
+    repo = Path(repo).resolve()
+    try:
+        name = repo_name(repo / "x")
+    except OSError:  # git not installed
+        name = None
+    return run_key(name or repo.name, task)
+
+
 def run_key_for_plan(plan):
+    """Plans live in <repo>/.plans/."""
     plan = Path(plan).resolve()
-    return run_key(repo_name(plan) or plan.parent.parent.name, plan.stem)
+    return run_key_for_repo(plan.parent.parent, plan.stem)
 
 
 def run_status_path(key):
@@ -1011,38 +1023,41 @@ def started_since(status, since):
         return False
 
 
-def wait_for_run(key, since, timeout=WAIT_TIMEOUT_SECONDS, start_timeout=WAIT_START_SECONDS,
-                 poll=WAIT_POLL_SECONDS, sleep=time.sleep, clock=time.monotonic):
-    """Block until a run of key started at or after since ends, and return its final status.
-    A status file from an earlier run is ignored, so a rerun never returns the old verdict. Calls no model."""
+def wait_for_run(key, launched, slack=WAIT_START_SLACK_SECONDS, timeout=WAIT_TIMEOUT_SECONDS,
+                 start_timeout=WAIT_START_SECONDS, poll=WAIT_POLL_SECONDS, sleep=time.sleep, clock=time.monotonic):
+    """Block until the run that wait is for ends, and return its final status. Calls no model.
+    A run counts when it started after wait was launched, or when it was seen running and started at most slack
+    seconds before (the pipeline may start first). A verdict from any earlier run is ignored."""
     begin = clock()
+    earliest = launched - timedelta(seconds=slack)
+    watched_pid = None
     while True:
         status = read_run_status(key)
-        if not status or not started_since(status, since):
-            if clock() - begin > start_timeout:
-                sys.exit(f"no run of {key} started within {start_timeout // 60} minutes")
-        elif status.get("status") != RUNNING:
-            return status
-        elif not pid_alive(status["pid"]):
-            # The run may have written its verdict and exited between the read above and this check
-            latest = read_run_status(key)
-            if latest and latest.get("status") != RUNNING:
-                return latest
-            write_run_status(key, status="crashed", result="the pipeline process ended without a verdict",
-                             ended=datetime.now().isoformat(timespec="seconds"))
-            return read_run_status(key)
-        elif clock() - begin > timeout:
-            sys.exit(f"{key} still running after {timeout // 3600} hours; stopped waiting (pid {status['pid']})")
+        if status and started_since(status, earliest):
+            if status.get("status") == RUNNING:
+                watched_pid = status["pid"]
+                if not pid_alive(watched_pid):
+                    # The run may have written its verdict and exited between the read above and this check
+                    latest = read_run_status(key)
+                    if latest and latest.get("status") != RUNNING:
+                        return latest
+                    write_run_status(key, status="crashed", result="the pipeline process ended without a verdict",
+                                     ended=datetime.now().isoformat(timespec="seconds"))
+                    return read_run_status(key)
+                if clock() - begin > timeout:
+                    sys.exit(f"{key} still running after {timeout // 3600} hours; stopped waiting (pid {watched_pid})")
+            elif started_since(status, launched) or (watched_pid is not None and status.get("pid") == watched_pid):
+                return status
+        if watched_pid is None and clock() - begin > start_timeout:
+            sys.exit(f"no run of {key} started within {start_timeout // 60} minutes")
         sleep(poll)
 
 
 def cmd_wait(args, cfg):
     folder = Path(args.repo or ".").resolve()
-    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, cwd=folder)
-    repo = Path(top.stdout.strip()) if top.returncode == 0 and top.stdout.strip() else folder
-    key = run_key(repo_name(repo / "x") or repo.name, args.task)
-    since = datetime.now() - timedelta(seconds=WAIT_START_SLACK_SECONDS)
-    status = wait_for_run(key, since)
+    if not folder.is_dir():
+        sys.exit(f"--repo {folder} is not a folder")
+    status = wait_for_run(run_key_for_repo(folder, args.task), datetime.now())
     print(f"{args.task}: {status['status']}: {status.get('result') or '-'}")
     if status["status"] not in WAIT_OK_STATUSES:
         sys.exit(1)
