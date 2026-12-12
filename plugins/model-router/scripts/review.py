@@ -48,8 +48,9 @@ MAX_FIX_ROUNDS = 2
 READ_ONLY_TOOLS = "Read,Grep,Glob"
 WRITE_TOOLS = "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch"
 VERDICT_RE = re.compile(r"VERDICT:\s*(PASS|FAIL)\s*;\s*BUGS:\s*(\d+)", re.I)
-FILES_BLOCK_RE = re.compile(r"^(?:#+\s*Files\b|\s*[-*]\s*\*\*Files\*\*)(.*?)(?=^#+\s|^\s*[-*]\s*\*\*\w|\Z)",
-                            re.M | re.S | re.I)
+FILES_HEADING_RE = re.compile(r"^#+\s*Files\b(.*?)(?=^#+\s|\Z)", re.M | re.S | re.I)
+FILES_BULLET_RE = re.compile(r"^\s*[-*]\s*\*\*Files\*\*(.*?)(?=^#+\s|^\s*[-*]\s*\*\*\w|\Z)", re.M | re.S | re.I)
+SERIOUS_RE = re.compile(r"^\s*[-*]\s*\**\s*(critical|high|medium)\b", re.M | re.I)
 FINDING_RE = re.compile(r"^\s*\d+[.)]\s", re.M)
 ITEM_RE = re.compile(r"^\s*(?:[-*]|\d+[.)])\s", re.M)
 PATH_RE = re.compile(r"[\w.\-/\\]+\.[A-Za-z][\w]{0,7}\b")
@@ -93,7 +94,7 @@ Output exactly this markdown and nothing else:
 ## Checklist
 Final status per Done checklist item (MET / NOT MET / BUILD) with evidence.
 ## Confirmed
-Severity, file:line, the defect, the evidence. "None." if none.
+One bullet per item, starting with its severity: `- **High**`, `- **Medium**` or `- **Low**`, then file:line, the defect, the evidence. "None." if none.
 ## Rejected
 One line per WRONG or UNREACHABLE finding with evidence. Omit if empty.
 ## Unverifiable
@@ -122,10 +123,15 @@ def executable(name):
 # ---------- free pre-checks ----------
 
 def planned_paths(plan_text):
-    m = FILES_BLOCK_RE.search(plan_text)
+    m = FILES_HEADING_RE.search(plan_text) or FILES_BULLET_RE.search(plan_text)
     if not m:
         return None
-    return {p.replace("\\", "/").strip("./").lower() for p in PATH_RE.findall(m.group(1))}
+    paths = {p.replace("\\", "/").strip("./").lower() for p in PATH_RE.findall(m.group(1))}
+    return paths or None
+
+
+def serious_count(confirmed):
+    return len(SERIOUS_RE.findall(confirmed or ""))
 
 
 def out_of_plan(changed, planned):
@@ -420,7 +426,7 @@ def test_gate(plan, info, repo, base, round_number, cfg, name):
 
 # ---------- main flow ----------
 
-def run_review(plan, base, round_number):
+def run_review(plan, base, round_number, score=True):
     plan = Path(plan).resolve()
     if not plan.is_file():
         sys.exit(f"plan not found: {plan}")
@@ -484,7 +490,9 @@ def run_review(plan, base, round_number):
              "rejected": len(ITEM_RE.findall(section(verified, "## Rejected") or "")),
              "scope_violations": scope_violations,
              "checklist_not_met": (section(verified, "## Checklist") or "").upper().count("NOT MET")}
-    if verdict == "PASS" or round_number >= MAX_FIX_ROUNDS:
+    if not score:
+        print("re-review after bug-fix round; not scored")
+    elif verdict == "PASS" or round_number >= MAX_FIX_ROUNDS:
         if info["model"]:
             print(record_score(plan, "pass" if verdict == "PASS" else "fail", round_number, bugs, cfg, files, lines, stats))
         else:
@@ -497,6 +505,7 @@ def run_review(plan, base, round_number):
         saved = tips.save(name, info["model"], plan.stem, learned)
         print(f"tips saved: {saved}")
     return {"verdict": verdict, "bugs": bugs, "files": files, "lines": lines, "reviewer": reviewer,
+            "serious_bugs": serious_count(confirmed),
             "first_confirmed": "" if confirmed.startswith("None") else confirmed.splitlines()[0] if confirmed else ""}
 
 
