@@ -310,11 +310,14 @@ def baseline_passes(command, repo, base, timeout):
 
 def comparable(output, root):
     """Output made comparable across checkouts: a line cut short by the BUILD_OUTPUT_CHARS tail is dropped, slashes
-    are forward, and the checkout folder (any case, either slash) reads <root>."""
+    are forward, and the checkout folder (any case, either slash, as given or through a junction/symlink) reads <root>."""
     if len(output) >= BUILD_OUTPUT_CHARS:
         output = output.split("\n", 1)[1] if "\n" in output else ""
     output = output.replace("\\", "/")
-    return re.sub(re.escape(Path(root).resolve().as_posix()), "<root>", output, flags=re.IGNORECASE)
+    # Longest spelling first, so a resolved path never half-masks one that extends it
+    for spelling in sorted({Path(root).absolute().as_posix(), Path(root).resolve().as_posix()}, key=len, reverse=True):
+        output = re.sub(re.escape(spelling), "<root>", output, flags=re.IGNORECASE)
+    return output
 
 
 def failure_tail(output):
