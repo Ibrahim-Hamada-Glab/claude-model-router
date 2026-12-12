@@ -421,8 +421,10 @@ def escalated_target(cfg, worktree_plan, current, forced):
     return route_plan(worktree_plan, cfg, escalate=True)["target"]
 
 
-def fix_round(cfg, worktree, worktree_plan, target, round_number, base):
+def fix_round(cfg, worktree, worktree_plan, target, round_number, base, kind="fail"):
     """One headless fix run by target, then a new review; None (after saying why) when the round cannot continue."""
+    label = "bug-fix round" if kind == "bugs" else "fix round"
+    prompt_key, container_key = ("bugFixPrompt", "containerBugFixPrompt") if kind == "bugs" else ("fixPrompt", "containerFixPrompt")
     task = worktree_plan.stem
     plan_rel = f".plans/{worktree_plan.name}"
     report = f".plans/{task}.review.md"
@@ -432,47 +434,47 @@ def fix_round(cfg, worktree, worktree_plan, target, round_number, base):
     if use_container:
         try_host_first = not container.host_auto_denied()
         if try_host_first:
-            prompt = cfg["pipeline"]["fixPrompt"].format(plan=plan_rel, report=report)
+            prompt = cfg["pipeline"][prompt_key].format(plan=plan_rel, report=report)
             argv = implementer_argv(cfg, target, prompt)
             if argv:
-                print(f"fix round {round_number}: " + " ".join(argv))
+                print(f"{label} {round_number}: " + " ".join(argv))
                 run = run_implementer(cfg, argv, worktree)
                 if not run["timeout"]:
                     commits = int(git(["rev-list", "--count", f"{head}..HEAD"], worktree).strip())
                     if setup_failure(run, commits) in container.AUTO_DENIAL_REASONS:
-                        print(f"fix round {round_number}: agy host --mode auto denied ({last_line(run)}); "
+                        print(f"{label} {round_number}: agy host --mode auto denied ({last_line(run)}); "
                               "remembering and retrying in container")
                         container.remember_host_auto_denied()
                         reset_worktree(worktree, head)
                         run = None
         if run is None:
-            c_prompt = cfg["pipeline"]["containerFixPrompt"].format(plan=plan_rel, report=report)
-            commit_msg = f"{task}: fix round {round_number} by agy/{target['model']} (container)"
+            c_prompt = cfg["pipeline"][container_key].format(plan=plan_rel, report=report)
+            commit_msg = f"{task}: {label} {round_number} by agy/{target['model']} (container)"
             run, unavailable = run_agy_container(cfg, target, worktree, task, round_number,
-                                                 c_prompt, f"fix round {round_number}", commit_msg)
+                                                 c_prompt, f"{label} {round_number}", commit_msg)
             if unavailable:
-                print(f"fix round {round_number} stopped: agy container unavailable ({unavailable})")
+                print(f"{label} {round_number} stopped: agy container unavailable ({unavailable})")
                 return None
     else:
-        prompt = cfg["pipeline"]["fixPrompt"].format(plan=plan_rel, report=report)
+        prompt = cfg["pipeline"][prompt_key].format(plan=plan_rel, report=report)
         argv = implementer_argv(cfg, target, prompt)
         if not argv:
-            print(f"fix round {round_number} stopped: {target['cli']} CLI not installed")
+            print(f"{label} {round_number} stopped: {target['cli']} CLI not installed")
             return None
-        print(f"fix round {round_number}: " + " ".join(argv))
+        print(f"{label} {round_number}: " + " ".join(argv))
         run = run_implementer(cfg, argv, worktree, claude_env() if target["cli"] == "claude" else None)
     if run["timeout"]:
-        print(f"fix round {round_number} timed out after {cfg['pipeline']['timeoutSeconds']}s")
+        print(f"{label} {round_number} timed out after {cfg['pipeline']['timeoutSeconds']}s")
         return None
     commits = int(git(["rev-list", "--count", f"{head}..HEAD"], worktree).strip())
     problem = setup_failure(run, commits)
     if problem:
-        print(f"fix round {round_number} stopped, setup failure: {problem} ({last_line(run)})")
+        print(f"{label} {round_number} stopped, setup failure: {problem} ({last_line(run)})")
         return None
     if run["returncode"] != 0 or commits == 0:
-        print(f"fix round {round_number} stopped: exit {run['returncode']}, {commits} new commits ({last_line(run)})")
+        print(f"{label} {round_number} stopped: exit {run['returncode']}, {commits} new commits ({last_line(run)})")
         return None
-    return run_review(worktree_plan, base, round_number)
+    return run_review(worktree_plan, base, round_number, **({"score": False} if kind == "bugs" else {}))
 
 
 def main():
@@ -631,6 +633,16 @@ def run(args, cfg):
             break
         review = result
         print(f"fix round {round_number} by {round_target['cli']}/{round_target['model']}: {review['verdict']}")
+    bug_fix = False
+    if review["verdict"] == "PASS" and review.get("serious_bugs", 0) > 0:
+        before = review["serious_bugs"]
+        fixed = fix_round(cfg, worktree, worktree_plan, target, round_number + 1, args.base, kind="bugs")
+        if fixed is None:
+            print("bug-fix round did not run to a review; the first review stands")
+        else:
+            bug_fix = True
+            review = fixed
+            print(f"bug-fix round: {before} -> {review.get('serious_bugs', 0)} Medium+ bugs")
     verdict = review["verdict"]
     if verdict == "BASELINE_FAIL":
         message = f"the base commit already fails {review['reviewer']}; fix the base, then re-run the review"
@@ -643,8 +655,8 @@ def run(args, cfg):
         f"{info['model']} passed independent review ({review['reviewer']}); "
         f"{review['files']} files, {review['lines']} lines" if verdict == "PASS" else "none",
         review["first_confirmed"] or "none", approach)
-    print(f"\npipeline done: {verdict} after {round_number} fix rounds. Work is on branch {branch} in {worktree}; merge it when you are happy.")
-    return verdict, f"branch {branch}, {round_number} fix rounds"
+    print(f"\npipeline done: {verdict} after {round_number} fix rounds{', bug-fix round' if bug_fix else ''}. Work is on branch {branch} in {worktree}; merge it when you are happy.")
+    return verdict, f"branch {branch}, {round_number} fix rounds" + (", bug-fix round" if bug_fix else "")
 
 
 if __name__ == "__main__":
