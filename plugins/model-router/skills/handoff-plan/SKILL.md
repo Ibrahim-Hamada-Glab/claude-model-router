@@ -13,6 +13,7 @@ description: Use when a task spans more than ~2 files and will be implemented by
    - **Files**: each file to create/modify, with what changes (method names, signatures, fields).
    - **Reuse**: existing helpers/patterns to use, with file paths. Say what NOT to create.
    - **Steps**: ordered, small, each one buildable. Step 1 is always `python "<L>" recall "<repo>" --tags <2-4 task tags>`; the last step before committing is `python "<L>" add ...` (or `skip`) for this task. `<L>` is the absolute path of this plugin's `scripts/learn.py` (`${CLAUDE_PLUGIN_ROOT}/scripts/learn.py`, resolved), because the implementer runs outside the plugin.
+   - Do not add a plugin version bump to the plan; `route.py land` bumps it.
    - **Edge cases**: inputs and expected behavior.
    - **Out of scope**: what must not be touched.
    - **Decisions**: decisions already taken with the user that the implementer must follow (from memory and this conversation), one line each,

@@ -21,6 +21,7 @@ import pr  # noqa: E402
 import contextlib
 import inspect
 import container  # noqa: E402
+import land  # noqa: E402
 
 
 CFG = {
@@ -1326,6 +1327,201 @@ class ContainerTests(unittest.TestCase):
             warnings = route.check_agy(self.CONTAINER_CFG)
         self.assertEqual(1, len(warnings))
         self.assertIn("agy container unavailable:", warnings[0])
+
+
+class LandTests(unittest.TestCase):
+    """Real temp git repo: main checkout on master and a worktree on ai/t."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name).resolve()
+        self.main = base / "app"
+        self.work = base / "app-t"
+        self.main.mkdir()
+        self.git("init", "-b", "master")
+        self.git("config", "user.email", "t@example.com")
+        self.git("config", "user.name", "t")
+        self.manifest = self.main / "plugins" / "p" / ".claude-plugin" / "plugin.json"
+        self.manifest.parent.mkdir(parents=True)
+        self.manifest.write_bytes(b'{\r\n  "name": "p",\r\n  "version": "1.2.3"\r\n}\r\n')
+        (self.main / "plugins" / "p" / "a.txt").write_text("1", encoding="utf-8")
+        self.git("add", ".")
+        self.git("commit", "-m", "init")
+        self.git("worktree", "add", str(self.work), "-b", "ai/t")
+        (self.main / ".git" / "info" / "exclude").write_text(".plans/\n", encoding="utf-8")
+        (self.main / ".plans").mkdir()
+        (self.main / ".plans" / "t.md").write_text("# T\n", encoding="utf-8")
+        self.cfg = {"pipeline": {"branchPrefix": "ai/"}}
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(["git", *args], cwd=cwd or self.main, check=True, capture_output=True,
+                              text=True).stdout.strip()
+
+    def land(self, *extra):
+        args = argparse_namespace(extra)
+        with mock.patch.object(Path, "cwd", return_value=self.main),                 mock.patch.object(repo_commands, "REPOS", self.main.parent / "repos.json"),                 mock.patch.object(land, "run_build", return_value=(True, "")),                 mock.patch("notify.notify"):
+            land.run(args, self.cfg)
+
+    def feature(self, path="plugins/p/a.txt", text="2"):
+        target = self.work / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+        self.git("add", ".", cwd=self.work)
+        self.git("commit", "-m", "feature", cwd=self.work)
+
+    def version(self):
+        return self.manifest.read_bytes()
+
+    def test_clean_run_lands_and_bumps_minor(self):
+        self.feature()
+        (self.work / "tests").mkdir()
+        (self.work / "tests" / "test_a.py").write_text("x", encoding="utf-8")
+        self.land("--no-install")
+        self.assertIn(b'"version": "1.3.0"\r\n', self.version())
+        self.assertEqual("2", (self.main / "plugins" / "p" / "a.txt").read_text(encoding="utf-8"))
+        self.assertIn("tests: t", self.git("log", "--format=%s", "master"))
+        self.assertFalse(self.work.exists())
+        self.assertEqual("", self.git("branch", "--list", "ai/t"))
+
+    def test_patch_flag_raises_patch(self):
+        self.feature()
+        self.land("--patch", "--no-install")
+        self.assertIn(b'"version": "1.2.4"', self.version())
+
+    def test_repo_without_plugin_json_lands_without_bump(self):
+        self.manifest.unlink()
+        self.git("commit", "-am", "drop manifest")
+        self.git("merge", "master", cwd=self.work)
+        self.feature()
+        self.land("--no-install")
+        self.assertNotIn("land t", self.git("log", "--format=%s", "master"))
+        self.assertEqual("feature", self.git("log", "-1", "--format=%s", "master"))
+
+    def test_non_version_conflict_aborts_and_keeps_target(self):
+        self.feature(text="branch")
+        (self.main / "plugins" / "p" / "a.txt").write_text("main", encoding="utf-8")
+        self.git("commit", "-am", "main change")
+        before = self.git("rev-parse", "master")
+        with self.assertRaises(SystemExit) as raised:
+            self.land("--no-install")
+        self.assertEqual(land.CONFLICT_EXIT, raised.exception.code)
+        self.assertEqual(before, self.git("rev-parse", "master"))
+        self.assertEqual("", self.git("status", "--porcelain", cwd=self.work))
+        self.assertTrue(self.work.exists())
+
+    def test_plugin_json_conflict_takes_target_then_bumps_once(self):
+        self.manifest.write_bytes(b'{\r\n  "name": "p",\r\n  "version": "1.2.9"\r\n}\r\n')
+        branch_manifest = self.work / "plugins" / "p" / ".claude-plugin" / "plugin.json"
+        branch_manifest.write_bytes(b'{\r\n  "name": "p",\r\n  "version": "1.5.0"\r\n}\r\n')
+        self.git("commit", "-am", "branch bump", cwd=self.work)
+        self.git("commit", "-am", "main bump")
+        self.feature()
+        self.land("--no-install")
+        self.assertIn(b'"version": "1.3.0"', self.version())
+        self.assertEqual(1, self.git("log", "--format=%s", "master").count("land t"))
+
+    def test_lock_file_stops_before_any_git_change(self):
+        self.feature()
+        git_dir = Path(self.git("rev-parse", "--absolute-git-dir", cwd=self.work))
+        (git_dir / "agent-session.lock").write_text("other", encoding="utf-8")
+        before = self.git("rev-parse", "master")
+        with self.assertRaises(SystemExit):
+            self.land("--no-install")
+        self.assertEqual(before, self.git("rev-parse", "master"))
+        self.assertTrue(self.work.exists())
+
+    def test_install_runs_claude_plugin_commands(self):
+        (self.main / ".claude-plugin").mkdir()
+        (self.main / ".claude-plugin" / "marketplace.json").write_text('{"name": "mk"}', encoding="utf-8")
+        calls = []
+        with mock.patch.object(land.subprocess, "run", side_effect=lambda argv, **kw: calls.append(argv) or completed(0, "ok")):
+            land.install(self.main, ["p"])
+        self.assertEqual([["claude", "plugin", "marketplace", "update", "mk"],
+                          ["claude", "plugin", "update", "p@mk"]], calls)
+
+    def test_target_checked_out_in_another_folder_is_left_alone(self):
+        self.feature()
+        self.git("checkout", "-b", "dev")
+        other = self.main.parent / "app-other"
+        self.git("worktree", "add", str(other), "master")
+        before = self.git("rev-parse", "master")
+        with self.assertRaises(SystemExit) as raised:
+            self.land("--no-install")
+        self.assertIn("is ready", str(raised.exception.code))
+        self.assertEqual(before, self.git("rev-parse", "master"))
+
+    def test_branch_deleted_when_main_repo_is_on_another_branch(self):
+        self.feature()
+        self.git("checkout", "-b", "dev")
+        self.land("--no-install")
+        self.assertEqual("feature", self.git("log", "-1", "--format=%s", "master~1"))
+        self.assertEqual("", self.git("branch", "--list", "ai/t"))
+
+    def test_saved_test_patch_keeps_binary_and_crlf(self):
+        tests = self.work / "tests"
+        tests.mkdir()
+        (tests / "test_a.py").write_bytes(b"a = 1\r\nb = 2\r\n")
+        self.git("add", ".", cwd=self.work)
+        self.git("commit", "-m", "add test", cwd=self.work)
+        (tests / "test_a.py").write_bytes(b"a = 1\r\nb = 3\r\n")
+        (tests / "fixture.bin").write_bytes(bytes(range(256)))
+        patch = land.save_test_patch(self.main, self.work, ["tests/test_a.py", "tests/fixture.bin"], "t")
+        self.assertEqual("", self.git("status", "--porcelain", cwd=self.work))
+        self.assertTrue((tests / "test_a.py").exists())
+        self.git("apply", str(patch), cwd=self.work)
+        self.assertEqual(b"a = 1\r\nb = 3\r\n", (tests / "test_a.py").read_bytes())
+        self.assertEqual(bytes(range(256)), (tests / "fixture.bin").read_bytes())
+
+    def test_each_plugin_gets_its_own_version_in_the_message(self):
+        second = self.main / "plugins" / "q" / ".claude-plugin" / "plugin.json"
+        second.parent.mkdir(parents=True)
+        second.write_bytes(b'{"name": "q", "version": "2.4.0"}')
+        self.git("add", ".")
+        self.git("commit", "-m", "add q")
+        self.git("merge", "master", cwd=self.work)
+        self.feature()
+        self.feature("plugins/q/b.txt")
+        versions = land.bump_version(self.work, "master", False, "t")
+        self.assertEqual({"p": "1.3.0", "q": "2.5.0"}, versions)
+        self.assertEqual("p 1.3.0, q 2.5.0: land t", self.git("log", "-1", "--format=%s", cwd=self.work))
+
+    def test_rerun_after_stop_does_not_fail_on_empty_bump(self):
+        self.feature()
+        self.assertEqual({"p": "1.3.0"}, land.bump_version(self.work, "master", False, "t"))
+        head = self.git("rev-parse", "HEAD", cwd=self.work)
+        self.assertEqual({"p": "1.3.0"}, land.bump_version(self.work, "master", False, "t"))
+        self.assertEqual(head, self.git("rev-parse", "HEAD", cwd=self.work))
+
+    def test_branch_deleted_when_worktree_folder_cannot_be_removed(self):
+        self.feature()
+        real_run = land.subprocess.run
+
+        def remove_unregisters_but_fails(argv, **kwargs):
+            if argv[:3] == ["git", "worktree", "remove"]:
+                real_run(["git", "worktree", "remove", argv[3]], **kwargs)
+                self.work.mkdir()
+                return subprocess.CompletedProcess(argv, 1, "", "error: failed to delete: Permission denied")
+            return real_run(argv, **kwargs)
+        with mock.patch.object(land.subprocess, "run", side_effect=remove_unregisters_but_fails):
+            self.land("--no-install")
+        self.assertEqual("", self.git("branch", "--list", "ai/t"))
+
+    def test_saved_patch_ignores_diff_color_config(self):
+        self.git("config", "color.diff", "always")
+        tests = self.work / "tests"
+        tests.mkdir()
+        (tests / "test_a.py").write_text("x = 1\n", encoding="utf-8")
+        patch = land.save_test_patch(self.main, self.work, ["tests/test_a.py"], "t")
+        self.assertNotIn(b"\x1b[", patch.read_bytes())
+        self.git("apply", str(patch), cwd=self.work)
+
+
+def argparse_namespace(extra):
+    import argparse
+    parser = argparse.ArgumentParser()
+    land.add_arguments(parser)
+    return parser.parse_args(["t", *extra])
 
 
 if __name__ == "__main__":

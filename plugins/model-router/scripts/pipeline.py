@@ -607,6 +607,10 @@ def run(args, cfg):
         review = result
         print(f"fix round {round_number} by {round_target['cli']}/{round_target['model']}: {review['verdict']}")
     verdict = review["verdict"]
+    if verdict == "BASELINE_FAIL":
+        message = f"the base commit already fails {review['reviewer']}; fix the base, then re-run the review"
+        print(f"\npipeline done: BASELINE_FAIL: {message}. Work is on branch {branch} in {worktree}.")
+        return verdict, message
     approach += f"; fix rounds: {round_number}" + (f"; escalated to {round_target['model']}" if escalated else "")
     passed_clean = verdict == "PASS" and review["bugs"] == 0
     record_learning(

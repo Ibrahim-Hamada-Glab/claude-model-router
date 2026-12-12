@@ -14,6 +14,7 @@ from route import DATA  # noqa: E402
 
 REPOS = DATA / "repos.json"
 KINDS = ("build", "test")
+COMMIT_TESTS = "commitTests"  # false: land saves leftover tests as a patch instead of committing them
 if sys.platform == "win32":
     import msvcrt
 else:
@@ -135,7 +136,7 @@ def try_lock(fd):
         raise
 
 
-def unlock(fd):
+def unlock(fd, lock):
     try:
         if sys.platform == "win32":
             os.lseek(fd, 0, os.SEEK_SET)
@@ -143,19 +144,20 @@ def unlock(fd):
         else:
             fcntl.flock(fd, fcntl.LOCK_UN)
     except OSError as error:
-        print(f"warning: cannot unlock {REPOS}: {error}", file=sys.stderr)
+        print(f"warning: cannot unlock {lock}: {error}", file=sys.stderr)
 
 
 @contextmanager
-def locked():
-    """Hold the OS lock on repos.json.lock for a read-modify-write. The lock file itself stays on disk.
-    Yields False (and the caller skips its update) when the lock cannot be taken in time."""
-    lock = REPOS.with_name(REPOS.name + ".lock")
+def locked(target=None, skipped="command not remembered"):
+    """Hold the OS lock on <target>.lock (default repos.json) for a read-modify-write. The lock file itself stays on disk.
+    Yields False (and the caller skips its update, warning `skipped`) when the lock cannot be taken in time."""
+    target = target or REPOS
+    lock = target.with_name(target.name + ".lock")
     try:
         lock.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(lock, os.O_CREAT | os.O_RDWR)
     except OSError as error:
-        print(f"warning: cannot open {lock}: {error}; command not remembered", file=sys.stderr)
+        print(f"warning: cannot open {lock}: {error}; {skipped}", file=sys.stderr)
         yield False
         return
     try:
@@ -163,18 +165,18 @@ def locked():
         try:
             while not try_lock(fd):
                 if time.monotonic() > deadline:
-                    print(f"warning: {lock} is held by another run; command not remembered", file=sys.stderr)
+                    print(f"warning: {lock} is held by another run; {skipped}", file=sys.stderr)
                     yield False
                     return
                 time.sleep(LOCK_POLL_SECONDS)
         except OSError as error:
-            print(f"warning: cannot lock {lock}: {error}; command not remembered", file=sys.stderr)
+            print(f"warning: cannot lock {lock}: {error}; {skipped}", file=sys.stderr)
             yield False
             return
         try:
             yield True
         finally:
-            unlock(fd)
+            unlock(fd, lock)
     finally:
         os.close(fd)
 
@@ -192,7 +194,7 @@ def update(repo_name, change):
         entry = dict(entry) if isinstance(entry, dict) else {}
         if not change(entry):
             return
-        if any(entry.get(kind) for kind in KINDS):
+        if any(entry.get(kind) for kind in KINDS) or COMMIT_TESTS in entry:
             entry["updated"] = date.today().isoformat()
             data[repo_name] = entry
         else:
@@ -222,6 +224,15 @@ def remember(repo_name, kind, command):
         if entry.get(kind) == command:
             return False
         entry[kind] = command
+        return True
+    update(repo_name, change)
+
+
+def set_commit_tests(repo_name, value):
+    def change(entry):
+        if entry.get(COMMIT_TESTS) == value:
+            return False
+        entry[COMMIT_TESTS] = value
         return True
     update(repo_name, change)
 

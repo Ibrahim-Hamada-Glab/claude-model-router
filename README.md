@@ -84,6 +84,7 @@ In a Claude Code session inside a git repo:
 | `approved` / `run <task>` | Full pipeline in the background; you get PASS/FAIL and the branch name |
 | `quick <task text>` | One-line task: writes `.plans/quick-<slug>.md` and runs the full pipeline (size S/M only) |
 | `pr <task>` | Push the branch and open a draft PR (GitHub only, needs `gh auth login`) |
+| `land <task>` | Commit leftover tests, merge the target in, run tests, bump the plugin version, fast-forward the target, remove the worktree and update the installed plugin (nothing is pushed) |
 | `route <task>` | Only picks the model and prints the interactive command for you to run |
 | `review <task>` | Independent review of the current branch against the plan |
 | `fix them` / `escalate` | Another fix round, or re-route one size up |
@@ -148,6 +149,10 @@ Default routes:
   review tokens are spent.
 - **Test gate** (free): after the build passes, the plan's `- Test:` command (else the repo's remembered one) runs the
   full suite. A failure is a fix round (`TEST_FAIL`) and no review tokens are spent.
+- **Baseline check** (free): when the build or test gate fails, the same command runs on the merge-base commit. If it
+  fails there too with the same last lines of output, the verdict is `BASELINE_FAIL`: not scored, no fix round; fix the
+  base, then re-run the review. A base that fails differently, or that may lack ignored setup (`node_modules`, a venv,
+  `.env` files), keeps the normal fix round.
 - **Scope check** (free): files changed outside the plan's Files list are flagged.
 - **First pass**: a fresh headless reviewer with no conversation context, from the other model family than the
   implementer (Gemini in read-only `agy --mode plan` for Claude-written code, Claude Opus for Gemini-written code).
