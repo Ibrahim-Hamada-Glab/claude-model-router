@@ -2118,7 +2118,9 @@ class BaselineTests(unittest.TestCase):
 class LeanSessionTests(unittest.TestCase):
     def test_review_session_has_only_read_tools_and_no_mcp_or_skills(self):
         done = subprocess.CompletedProcess([], 0, stdout=json.dumps({"result": "ok", "usage": {}}), stderr="")
-        with mock.patch.object(review.subprocess, "run", return_value=done) as run:
+        with mock.patch.object(review, "executable", return_value="claude"), \
+                mock.patch.object(review, "claude_env", return_value={}), \
+                mock.patch.object(review.subprocess, "run", return_value=done) as run:
             review.run_claude("p", Path("."), "sonnet")
         argv = run.call_args.args[0]
         self.assertEqual("Read,Grep,Glob", argv[argv.index("--tools") + 1])
