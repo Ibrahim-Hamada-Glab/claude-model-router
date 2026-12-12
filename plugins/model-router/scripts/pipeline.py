@@ -149,9 +149,10 @@ LEARNED_ASK = (" End your final message with one line starting 'Learned:' and on
                " repo should know (a command, a trap, a pattern), or 'Learned: none'.")
 # Same-line spaces only ([ \t]), so a bare 'Learned:' never takes the next line as its lesson
 LEARNED_RE = re.compile(r"^[ \t>#*-]*learned[ \t*]*:[ \t*]*(.*?)[ \t]*$", re.I | re.M)
-# The whole note is "none", "N/A" or "nothing" (optionally with a bracketed remark): no lesson.
-# "Nothing in CI runs lint" is a lesson.
-NO_LESSON_RE = re.compile(r"^(none|n/?a|nothing)(\s*\(.*\))?$", re.I)
+# No lesson: none / N/A / nothing followed by punctuation, a bracket, "new" or the end ("None - trivial",
+# "nothing new", "N/A, small task"). "Nothing in CI runs lint" is a lesson: a plain word follows.
+NO_LESSON_RE = re.compile(r"^(none|n/?a|nothing)(\s*[^\w\s]|\s+new\b|$)", re.I)
+NO_LESSON_WRAP = "`'\"_* "
 
 
 def pipeline_prompt(cfg, key, **values):
@@ -164,7 +165,7 @@ def learned_line(response):
     # Only bold markers and one final period go; backticks and underscores stay (inline code, __init__)
     note = found[-1].strip(" *") if found else ""
     note = note[:-1] if note.endswith(".") and not note.endswith("..") else note
-    return None if not note or NO_LESSON_RE.match(note.strip("`'\" ")) else note
+    return None if not note or NO_LESSON_RE.match(note.strip(NO_LESSON_WRAP)) else note
 
 
 def record_learning(repo, info, outcome, worked, failed, approach, learned=None):

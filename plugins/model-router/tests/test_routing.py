@@ -2126,7 +2126,9 @@ class LearnedLineTests(unittest.TestCase):
 
     def test_none_or_missing_gives_nothing(self):
         for text in ("Learned: none", "Learned: None.", "Learned: none (nothing new)", "Learned: N/A",
-                     "Learned: nothing", "Learned: `none`", "**Learned:** 'none'", "Learned:", "all done", "", None):
+                     "Learned: nothing", "Learned: `none`", "**Learned:** 'none'", "Learned:",
+                     "Learned: None - straightforward change", "Learned: nothing new", "Learned: N/A, trivial task",
+                     "Learned: _none_", "Learned: `none.`", "all done", "", None):
             self.assertIsNone(pipeline.learned_line(text))
 
     def test_lessons_that_start_like_none_are_kept(self):
