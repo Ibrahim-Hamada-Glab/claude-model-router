@@ -34,6 +34,11 @@ BASELINE_FOLDER = "baseline"
 BASELINE_CACHE = "baseline.json"
 # Ignored folders a fresh base worktree lacks; a base failure next to them may only mean "not installed there"
 DEPENDENCY_DIRS = {"node_modules", ".venv", "venv"}
+# Ignored env files a fresh base worktree lacks too: ".env" and ".env.<name>"
+ENV_FILE_RE = re.compile(r"^\.env(\..+)?$")
+# A base failure counts as BASELINE_FAIL only when both runs end with these same lines (paths and timings aside)
+FAILURE_TAIL_LINES = 20
+DURATION_RE = re.compile(r"\d+(\.\d+)?\s*(ms|s|sec|secs|seconds|m|min)\b")
 # How deep to look for DEPENDENCY_DIRS inside another ignored folder; deeper or under .git is not searched
 DEPENDENCY_SEARCH_DEPTH = 3
 MAX_DIFF_CHARS = 200_000
@@ -99,7 +104,7 @@ PASS only when no checklist item is NOT MET and there is no confirmed high- or m
 
 
 def git(args, cwd):
-    result = subprocess.run(["git", *args], capture_output=True, text=True, encoding="utf-8", cwd=cwd)
+    result = subprocess.run(["git", *args], capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=cwd)
     if result.returncode != 0:
         sys.exit(f"git {' '.join(args)} failed: {result.stderr.strip()}")
     return result.stdout
@@ -212,21 +217,25 @@ def read_baseline_cache():
         return {}
 
 
-def dependency_folders(repo):
-    """Ignored dependency folders (DEPENDENCY_DIRS, at any depth) in the checkout under review. git lists only the
-    topmost ignored folder (an ignored build/ hides build/node_modules), so other ignored folders are searched too."""
+def local_setup(repo):
+    """Ignored setup a fresh base worktree lacks: dependency folders (DEPENDENCY_DIRS) and env files (.env, .env.*),
+    at any depth, in the checkout under review. git lists only the topmost ignored folder (an ignored build/ hides
+    build/node_modules), so other ignored folders are searched too."""
     # -z: paths come unquoted (no "caf\303\251/" for non-ASCII names), NUL separated
     out = git_quiet(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"], repo) or ""
-    found = []
-    for entry in (path.strip("/") for path in out.split("\0") if path.endswith("/")):
+    paths = [path for path in out.split("\0") if path]
+    found = [path for path in paths if not path.endswith("/") and ENV_FILE_RE.match(path.rsplit("/", 1)[-1])]
+    for entry in (path.strip("/") for path in paths if path.endswith("/")):
         if DEPENDENCY_DIRS & set(entry.split("/")):
             found.append(entry + "/")
             continue
         top = Path(repo) / entry
-        for folder, subfolders, _ in os.walk(top):
+        for folder, subfolders, names in os.walk(top):
             hits = DEPENDENCY_DIRS.intersection(subfolders)
-            if hits:
-                found.append(Path(folder, sorted(hits)[0]).relative_to(repo).as_posix() + "/")
+            envs = sorted(name for name in names if ENV_FILE_RE.match(name))
+            if hits or envs:
+                hit = sorted(hits)[0] + "/" if hits else envs[0]
+                found.append(Path(folder).relative_to(repo).as_posix() + "/" + hit)
                 break
             depth = len(Path(folder).relative_to(top).parts)
             subfolders[:] = [] if depth >= DEPENDENCY_SEARCH_DEPTH else [d for d in subfolders if d != ".git"]
@@ -278,6 +287,9 @@ def baseline_passes(command, repo, base, timeout):
             print("warning: could not create the baseline worktree; baseline check skipped", file=sys.stderr)
             return None, ""
         passed, output = run_build(command, folder, timeout)
+        # The base ran in a temp folder: name it like the checkout so its output compares with the change's
+        for spelling in (str(folder), folder.as_posix()):
+            output = output.replace(spelling, top)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
         git_quiet(["worktree", "prune"], repo)
@@ -285,7 +297,7 @@ def baseline_passes(command, repo, base, timeout):
         print("warning: the command timed out on the base commit; baseline unknown", file=sys.stderr)
         return None, output
     if not passed:
-        installed = dependency_folders(repo)
+        installed = local_setup(repo)
         if installed:
             print(f"warning: the command fails on the base commit, but the base worktree lacks {', '.join(installed)}; "
                   "baseline unknown", file=sys.stderr)
@@ -293,6 +305,21 @@ def baseline_passes(command, repo, base, timeout):
         return False, output
     save_baseline(key, True)
     return True, output
+
+
+def failure_tail(output):
+    """The last FAILURE_TAIL_LINES non-empty lines, durations masked, for comparing a change's and the base's failure."""
+    lines = [DURATION_RE.sub("<time>", line.strip()) for line in output.splitlines() if line.strip()]
+    return lines[-FAILURE_TAIL_LINES:]
+
+
+def same_failure(output, base_output, kind):
+    """True when the change fails exactly as the base does; otherwise the change may add a failure of its own, so the
+    gate keeps its normal fix round."""
+    if failure_tail(output) == failure_tail(base_output):
+        return True
+    print(f"the base commit also fails {kind}, but differently; counted as this change's failure", file=sys.stderr)
+    return False
 
 
 def baseline_failure(plan, info, repo, base, round_number, kind, command, output, base_output):
@@ -333,7 +360,7 @@ def build_gate(plan, info, repo, base, round_number, cfg, name):
         repo_commands.remember(name, "build", info["build"])
         return None
     base_passed, base_output = baseline_passes(info["build"], repo, base, BUILD_TIMEOUT_SECONDS)
-    if base_passed is False:
+    if base_passed is False and same_failure(output, base_output, "build"):
         return baseline_failure(plan, info, repo, base, round_number, "build", info["build"], output, base_output)
     files, lines = diff_size(base, repo)
     plan.with_name(plan.stem + ".review.md").write_text(
@@ -362,7 +389,7 @@ def test_gate(plan, info, repo, base, round_number, cfg, name):
         repo_commands.remember(name, "test", command)
         return None
     base_passed, base_output = baseline_passes(command, repo, base, cfg["gates"]["testTimeoutSeconds"])
-    if base_passed is False:
+    if base_passed is False and same_failure(output, base_output, "tests"):
         return baseline_failure(plan, info, repo, base, round_number, "test", command, output, base_output)
     files, lines = diff_size(base, repo)
     plan.with_name(plan.stem + ".review.md").write_text(

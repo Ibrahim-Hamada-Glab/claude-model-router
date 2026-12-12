@@ -249,7 +249,13 @@ def run(args, cfg):
     if not args.keep_worktree:
         cleanup(main_repo, worktree, branch, target)
     if versions and not args.no_install:
-        install(main_repo, list(versions))
+        current = git(["branch", "--show-current"], main_repo).strip()
+        if current == target:
+            install(main_repo, list(versions))
+        else:
+            # The installed plugin is read from the main checkout's files, which are still on another branch
+            stage(f"plugin not updated: {main_repo} is on {current or 'a detached HEAD'}, not {target}; "
+                  f"check out {target} there, then run claude plugin update")
     notify(f"model-router: {args.task} LANDED", f"{target} at {sha}" + (f", {describe(versions)}" if versions else ""),
            cfg)
     stage(f"{args.task} landed on {target} at {sha}")
