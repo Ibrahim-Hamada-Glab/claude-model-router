@@ -40,15 +40,17 @@
   "learner": { "enabled": true, "alpha": 0.35, "ridge": 1.0, "prior": 0.75 },
   "scoring": { "minSamples": 3, "escalateBelow": 0.6, "fixRoundPenalty": 0.25, "bugPenalty": 0.1,
                "halfLifeDays": 60, "exploreEvery": 5 },
+  "dial": { "mode": "balanced", "presets": { "quality": 0.0, "balanced": 0.25, "save": 0.5 }, "quotaWeight": 0.2,
+            "defaultCostByCli": { "agy": 0.2, "claude": 0.8 } },
   "routes": {
-    "S":  [ { "cli": "agy", "model": "gemini-4-carbon-medium", "pool": "Gemini Models" },
-            { "cli": "claude", "model": "claude-sonnet-5-5" } ],
-    "M":  [ { "cli": "agy", "model": "gemini-4-carbon-medium", "pool": "Gemini Models" },
-            { "cli": "claude", "model": "claude-sonnet-5-5" } ],
-    "L":  [ { "cli": "agy", "model": "claude-sonnet-5-5-high", "pool": "Claude and GPT models" },
-            { "cli": "claude", "model": "claude-sonnet-5-5" } ],
-    "XL": [ { "cli": "agy", "model": "claude-opus-5-5-high", "pool": "Claude and GPT models" },
-            { "cli": "claude", "model": "claude-opus-5-5" } ]
+    "S":  [ { "cli": "agy", "model": "gemini-4-carbon-medium", "pool": "Gemini Models", "cost": 0.15 },
+            { "cli": "claude", "model": "claude-sonnet-5-5", "cost": 0.75 } ],
+    "M":  [ { "cli": "agy", "model": "gemini-4-carbon-medium", "pool": "Gemini Models", "cost": 0.15 },
+            { "cli": "claude", "model": "claude-sonnet-5-5", "cost": 0.75 } ],
+    "L":  [ { "cli": "agy", "model": "claude-sonnet-5-5-high", "pool": "Claude and GPT models", "cost": 0.5 },
+            { "cli": "claude", "model": "claude-sonnet-5-5", "cost": 0.75 } ],
+    "XL": [ { "cli": "agy", "model": "claude-opus-5-5-high", "pool": "Claude and GPT models", "cost": 0.8 },
+            { "cli": "claude", "model": "claude-opus-5-5", "cost": 1.0 } ]
   },
   "candidates": { "S": [], "M": [], "L": [], "XL": [] }
 }
