@@ -14,8 +14,10 @@ Scripts: `R="${CLAUDE_PLUGIN_ROOT}/scripts"`. Config: `~/.claude/plugins/data/mo
    - **Pipeline (hands-off; default for "run <task>" and for approving a plan written by `handoff-plan`)**: start it right away, no extra confirmation:
      `python "$R/pipeline.py" "<plan>" --base <plan's Base ref> [--dial <mode>]`.
      Where a Terminal panel tool (`run_in_terminal`) is available, start it in a new Terminal tab opened at the repo folder
-     (full absolute path) and link that tab, so the user watches the live `[implementer]` progress; read the tab
-     (`read_terminal`) for the verdict when it ends. Otherwise run it in the background.
+     (full absolute path) and link that tab, so the user watches the live `[implementer]` progress. Then start
+     `python "$R/route.py" wait <task>` in the background (it polls a status file every 15 s and calls no model, so it
+     spends no tokens); when it returns, read the tab (`read_terminal`) and relay the verdict. Otherwise run the
+     pipeline itself in the background.
      It runs pre-flight checks first (`route.py doctor`: claude signed in and usable, base ref, free worktree/branch;
      agy problems only warn), then routes, creates worktree `../<repo>-<task>` on branch `ai/<task>`, runs the model headless there
      (agy `--mode auto` / claude `--permission-mode auto`), appends confirmed past learnings (the bundled `scripts/learn.py recall`) and matching Claude memory decisions (project/feedback memories sharing a word with the repo name or tags, not already cited in the plan, max 1500 chars) to the worktree plan, records time + tokens, then runs the independent review, scores it and adds a learning record. If the review fails, the pipeline runs up to 2 fix rounds itself (round 1 by the same model, round 2 escalated one size up unless the target was forced or is already XL), re-reviewing after each, before reporting. A PASS with confirmed High/Medium bugs gets one extra bug-fix round by the same model, re-reviewed but not scored again.

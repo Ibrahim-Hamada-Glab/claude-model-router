@@ -22,6 +22,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from collections import defaultdict
 from datetime import date, datetime
 from pathlib import Path
@@ -29,6 +30,8 @@ from pathlib import Path
 DATA = Path.home() / ".claude" / "plugins" / "data" / "model-router"
 CONFIG = DATA / "routing.json"
 SCORES = DATA / "scores.jsonl"
+WAIT_POLL_SECONDS = 15
+RUNNING = "running"
 DASHBOARD = DATA / "dashboard.html"
 DEFAULT_CONFIG = Path(__file__).resolve().parent.parent / "routing.json"
 PLUGIN_JSON = Path(__file__).resolve().parents[1] / ".claude-plugin" / "plugin.json"
@@ -927,6 +930,73 @@ def cmd_container(args, cfg):
         sys.exit(result.returncode)
 
 
+# ---------- run status (route.py wait) ----------
+
+def run_status_path(task):
+    """<data>/runs/<task>.json; DATA is read at call time so tests can redirect it."""
+    return DATA / "runs" / f"{task}.json"
+
+
+def read_run_status(task):
+    try:
+        return json.loads(run_status_path(task).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+
+
+def write_run_status(run_name, **fields):
+    """Merge fields into the run's status; written to a temp file and replaced, so a reader never sees half."""
+    path = run_status_path(run_name)
+    status = {**(read_run_status(run_name) or {}), **fields}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(status, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def pid_alive(pid):
+    """True while the process runs. Never signals it (os.kill(pid, 0) would terminate it on Windows)."""
+    if sys.platform == "win32":
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        query_limited_information, still_active = 0x1000, 259
+        handle = kernel32.OpenProcess(query_limited_information, False, int(pid))
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            return bool(kernel32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == still_active
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def wait_for_run(task, poll=WAIT_POLL_SECONDS, sleep=time.sleep):
+    """Block until the task's pipeline run ends and return its final status. Calls no model while waiting."""
+    while True:
+        status = read_run_status(task)
+        if status is None:
+            sys.exit(f"no pipeline run recorded for {task} (looked in {run_status_path(task).parent})")
+        if status.get("status") != RUNNING:
+            return status
+        if not pid_alive(status["pid"]):
+            write_run_status(task, status="crashed", result="the pipeline process ended without a verdict",
+                             ended=datetime.now().isoformat(timespec="seconds"))
+            return read_run_status(task)
+        sleep(poll)
+
+
+def cmd_wait(args, cfg):
+    status = wait_for_run(args.task)
+    print(f"{args.task}: {status['status']}: {status.get('result') or '-'}")
+
+
 def cmd_agy_login(args, cfg):
     import container
     print(" ".join(container.login_command(cfg)))
@@ -970,10 +1040,12 @@ def main():
     container_sub = container_parser.add_subparsers(dest="container_cmd", required=True)
     container_sub.add_parser("build")
     sub.add_parser("agy-login")
+    wait = sub.add_parser("wait", help="block until a pipeline run ends (no tokens used while waiting)")
+    wait.add_argument("task")
     args = parser.parse_args()
     handlers = {"route": cmd_route, "record": cmd_record, "stats": cmd_stats, "dashboard": cmd_dashboard,
                 "doctor": cmd_doctor, "commands": cmd_commands, "container": cmd_container,
-                "agy-login": cmd_agy_login, "land": cmd_land, "dial": cmd_dial}
+                "agy-login": cmd_agy_login, "land": cmd_land, "dial": cmd_dial, "wait": cmd_wait}
     handlers[args.cmd](args, load_config())
 
 
