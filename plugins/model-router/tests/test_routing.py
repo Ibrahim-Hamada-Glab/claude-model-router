@@ -1877,15 +1877,19 @@ class BaselineTests(unittest.TestCase):
         def build(root, elapsed):
             return (f"{root}\\src\\Api\\Program.cs(12,5): error CS1002: ; expected [{root}\\src\\Api\\Api.csproj]\n"
                     f"Build FAILED.\n    1 Error(s)\nTime Elapsed {elapsed}\n  Total time: 1.2345 Seconds\n")
-        change = review.comparable(build(r"C:\work\repo", "00:00:03.27"), Path(r"C:/work/repo"))
-        base = review.comparable(build(r"c:\data\baseline\tmpab12", "00:00:05.91"), Path(r"C:\data\baseline\tmpab12"))
+        change_root = self.root / "work" / "repo"
+        base_root = self.root / "data" / "baseline" / "tmpab12"
+        change = review.comparable(build(change_root.as_posix().replace("/", "\\"), "00:00:03.27"), change_root)
+        base = review.comparable(build(base_root.as_posix().replace("/", "\\").lower(), "00:00:05.91"), base_root)
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertTrue(review.same_failure(change, base, "build"))
 
     def test_root_is_masked_as_given_and_resolved(self):
-        given = Path(r"C:/links/work")
-        with mock.patch.object(Path, "resolve", return_value=Path(r"D:/real/work")):
-            out = review.comparable("C:\\links\\work\\a.cs(1): error\nD:/real/work/b.cs(2): error", given)
+        given = self.root / "links" / "work"
+        real = self.root / "real" / "work"
+        given_bs = given.as_posix().replace("/", "\\")
+        with mock.patch.object(Path, "resolve", return_value=real):
+            out = review.comparable(f"{given_bs}\\a.cs(1): error\n{real.as_posix()}/b.cs(2): error", given)
         self.assertEqual("<root>/a.cs(1): error\n<root>/b.cs(2): error", out)
 
     def test_cut_short_first_line_is_dropped(self):
