@@ -89,8 +89,9 @@ In a Claude Code session inside a git repo:
 | `route <task>` | Only picks the model and prints the interactive command for you to run |
 | `review <task>` | Independent review of the current branch against the plan |
 | `fix them` / `escalate` | Another fix round, or re-route one size up |
-| `router stats` | Scores, time, tokens and planner calibration in the terminal |
-| `router dashboard` | Quick local HTML report |
+| `router stats` | Scores, time, tokens, planner calibration and estimated Claude tokens saved in the terminal |
+| `router dashboard` | Quick local HTML report (includes Claude savings & dial) |
+| `router dial [mode]` | Show or persist the quality/cost dial (`quality`, `balanced`, `save`, or `0.0`-`1.0`) |
 
 `<task>` is the plan's file name without `.md` (e.g. `.plans/trips-excel-export.md` -> `run trips-excel-export`).
 Reports land next to the plan as `<task>.review.md`.
@@ -98,10 +99,11 @@ Reports land next to the plan as `<task>.review.md`.
 Scripts can also be run directly:
 
 ```powershell
-python plugins/model-router/scripts/pipeline.py .plans/<task>.md --base main [--dry-run]
+python plugins/model-router/scripts/pipeline.py .plans/<task>.md --base main [--dial MODE] [--dry-run]
 python plugins/model-router/scripts/pr.py .plans/<task>.md --base main [--dry-run]
 python plugins/model-router/scripts/quick.py "<task>" [--size M] [--done "..."] [--dry-run]
-python plugins/model-router/scripts/route.py route .plans/<task>.md
+python plugins/model-router/scripts/route.py route .plans/<task>.md [--dial MODE]
+python plugins/model-router/scripts/route.py dial [quality|balanced|save|0.0..1.0]
 python plugins/model-router/scripts/review.py .plans/<task>.md --base main --round 0
 python plugins/model-router/scripts/route.py stats
 python plugins/model-router/scripts/route.py commands --repo . [--set-build CMD] [--set-test CMD] (an empty CMD clears it)
@@ -129,14 +131,21 @@ Only the task's worktree (`/work`) and the dedicated `model-router-agy-auth` vol
    (Claude Code has no pool). With none left, the last route is the fallback.
 3. **Contextual LinUCB learner** (default, `learner.enabled: true`): fits a time-decayed (60-day half-life),
    ridge-regularized linear model per implementer over historical non-forced scores using **size, work type, tag
-   overlap, repo match, and file count**. Picks the model with the highest upper confidence bound (`mean + alpha * std`,
-   config order breaks ties), exploring uncertain or unscored models naturally and retiring poor performers once
-   uncertainty shrinks. If all available models at a size have at least `minSamples` (3) scores and the best predicted
-   mean is below `escalateBelow` (0.6), the task moves up one size (unscored models at that size are tried first).
+   overlap, repo match, and file count**. Picks the model with the highest utility (`ucb - cost_weight * cost` where
+   `ucb = mean + alpha * std`, config order breaks ties), exploring uncertain or unscored models naturally and retiring
+   poor performers once uncertainty shrinks. If all available models at a size have at least `minSamples` (3) scores and
+   the best raw predicted mean is below `escalateBelow` (0.6), the task moves up one size (unscored models at that size
+   are tried first).
 4. **Legacy fixed rules** (`learner.enabled: false`): every 5th task of a size explores an available model with fewer
-   than 3 scores; otherwise the highest decayed average score (most specific match with >=3 samples: size + work + tag,
-   then size + work, then size) wins, trying an unscored model or escalating one size up when below 0.6.
-5. **Forced**: `--target <cli>:<model>` on `route.py route` or `pipeline.py` skips the rules above. The run is scored
+   than 3 scores; otherwise the highest utility (`avg - cost_weight * cost` on the most specific match with >=3 samples:
+   size + work + tag, then size + work, then size) wins, trying an unscored model or escalating one size up when raw `avg`
+   is below 0.6.
+5. **Quality / cost dial** (`dial` config, `route.py dial [MODE]`, or `--dial MODE` on `route.py route` / `pipeline.py`):
+   sets `cost_weight` via presets (`quality` = `0.0`, `balanced` = `0.25` default, `save` = `0.5`) or a float in `[0.0, 1.0]`.
+   Each target's effective cost combines its configured `cost` (or `defaultCostByCli`) with a pool-scarcity penalty
+   (`(100 - remainingPct) / 100 * quotaWeight`) so nearly depleted pools are spared while escalation decisions remain
+   purely quality-driven.
+6. **Forced**: `--target <cli>:<model>` on `route.py route` or `pipeline.py` skips the rules above. The run is scored
    with route kind `forced`: it shows in stats but never picks or skips a model, and the pipeline does not fall back.
 
 Default routes:
@@ -178,8 +187,9 @@ Default routes:
 
 | Key | Meaning |
 |---|---|
-| `routes.<size>` | Targets `{cli, model, pool?}`; best score wins, config order breaks ties and unscored starts |
-| `candidates.<size>` | Extra models to explore and then compete on score |
+| `routes.<size>` | Targets `{cli, model, pool?, cost?}`; highest utility wins, config order breaks ties |
+| `candidates.<size>` | Extra models to explore and then compete on utility |
+| `dial` | Quality-vs-cost dial (`mode`: `"balanced"`, `presets`: `quality`/`balanced`/`save`, `quotaWeight`, `defaultCostByCli`) |
 | `headless` / `clis` | Command templates for pipeline runs / interactive runs |
 | `notify` | A Windows toast appears when a pipeline run ends; disable with `"notify": {"enabled": false}` |
 | `container` | Isolated Docker runtime for `agy` (`enabled`, `image`, `authVolume`, `agyInstall`, `cpus`, `memory`) |

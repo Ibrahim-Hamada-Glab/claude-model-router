@@ -133,17 +133,29 @@ def predict(records, model, size, info, repo, cfg):
     }
 
 
-def pick_learned(targets, records, size, info, repo, cfg):
+def pick_learned(targets, records, size, info, repo, cfg, costs=None, cost_weight=0.0):
     """Evaluate predict(...) for every target (config order breaks exact ties)."""
-    preds = [(target, predict(records, target["model"], size, info, repo, cfg)) for target in targets]
+    cost_weight = float(cost_weight)
+    preds = []
+    for i, target in enumerate(targets):
+        pred = predict(records, target["model"], size, info, repo, cfg)
+        cost = float(costs[i]) if costs is not None else 0.0
+        utility = pred["ucb"] - cost_weight * cost
+        mean_utility = pred["mean"] - cost_weight * cost
+        pred["cost"] = cost
+        pred["utility"] = utility
+        preds.append((target, pred, mean_utility))
 
-    winner, winner_pred = preds[0]
-    best_mean_target, best_mean_pred = preds[0]
-    for target, pred in preds[1:]:
-        if pred["ucb"] > winner_pred["ucb"]:
+    winner, winner_pred, _ = preds[0]
+    best_mean_target, best_mean_pred, _ = preds[0]
+    best_mean_util_target, _, best_mean_util = preds[0]
+    for target, pred, mean_utility in preds[1:]:
+        if pred["utility"] > winner_pred["utility"]:
             winner, winner_pred = target, pred
         if pred["mean"] > best_mean_pred["mean"]:
             best_mean_target, best_mean_pred = target, pred
+        if mean_utility > best_mean_util:
+            best_mean_util_target, best_mean_util = target, mean_utility
 
-    is_exploring = (winner != best_mean_target) or (winner_pred["n_size"] < cfg["scoring"]["minSamples"])
+    is_exploring = (winner != best_mean_util_target) or (winner_pred["n_size"] < cfg["scoring"]["minSamples"])
     return winner, winner_pred, is_exploring, best_mean_target, best_mean_pred

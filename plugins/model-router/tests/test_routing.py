@@ -1,5 +1,6 @@
 """Routing, --target and environment helpers. Run: python -m unittest discover -s plugins/model-router/tests"""
 import io
+import json
 import os
 import subprocess
 import sys
@@ -773,7 +774,7 @@ class FixRoundTests(unittest.TestCase):
             reviews_called.append(round_number)
             return next(review_iter)
 
-        def fake_route(plan, cfg, escalate=False, forced=None):
+        def fake_route(plan, cfg, escalate=False, forced=None, dial=None):
             routes.append(escalate)
             return {"size": "L", "target": escalate_to if escalate else SONNET, "reasons": []}
 
@@ -2348,6 +2349,325 @@ class BaselineTests(unittest.TestCase):
         self.assertIn("pipeline done: BASELINE_FAIL", out.getvalue())
         fix_round.assert_not_called()
         learning.assert_not_called()
+
+
+class DialAndSavingsTests(unittest.TestCase):
+    DIAL_CFG = {
+        **CFG,
+        "dial": {
+            "mode": "balanced",
+            "presets": {"quality": 0.0, "balanced": 0.25, "save": 0.5},
+            "quotaWeight": 0.2,
+            "defaultCostByCli": {"agy": 0.2, "claude": 0.8},
+        },
+        "routes": {
+            "S": [
+                {"cli": "agy", "model": "gemini", "pool": "Gemini", "cost": 0.15},
+                {"cli": "claude", "model": "sonnet", "cost": 0.75},
+            ],
+            "M": [
+                {"cli": "agy", "model": "gemini", "pool": "Gemini", "cost": 0.15},
+                {"cli": "claude", "model": "sonnet", "cost": 0.75},
+            ],
+            "L": [
+                {"cli": "agy", "model": "sonnet-high", "pool": "Claude", "cost": 0.5},
+                {"cli": "claude", "model": "sonnet", "cost": 0.75},
+            ],
+            "XL": [
+                {"cli": "agy", "model": "opus-high", "pool": "Claude", "cost": 0.8},
+                {"cli": "claude", "model": "opus", "cost": 1.0},
+            ],
+        },
+        "candidates": {"S": [], "M": [], "L": [], "XL": []},
+    }
+
+    def setUp(self):
+        patcher_learner = mock.patch.object(learner, "date", FixedDate)
+        patcher_route = mock.patch.object(route, "date", FixedDate)
+        patcher_learner.start()
+        patcher_route.start()
+        self.addCleanup(patcher_learner.stop)
+        self.addCleanup(patcher_route.stop)
+
+    def test_resolve_dial_presets_floats_missing_config_and_invalid(self):
+        # Missing "dial" key defaults to ("quality", 0.0)
+        self.assertEqual(("quality", 0.0), route.resolve_dial(CFG))
+        # Config default mode ("balanced" -> 0.25)
+        self.assertEqual(("balanced", 0.25), route.resolve_dial(self.DIAL_CFG))
+        # Case-insensitive preset overrides
+        self.assertEqual(("quality", 0.0), route.resolve_dial(self.DIAL_CFG, "QUALITY"))
+        self.assertEqual(("balanced", 0.25), route.resolve_dial(self.DIAL_CFG, "Balanced"))
+        self.assertEqual(("save", 0.5), route.resolve_dial(self.DIAL_CFG, "save"))
+        # Numeric float strings and floats in [0.0, 1.0]
+        self.assertEqual(("0.00", 0.0), route.resolve_dial(self.DIAL_CFG, "0"))
+        self.assertEqual(("0.40", 0.4), route.resolve_dial(self.DIAL_CFG, "0.4"))
+        self.assertEqual(("1.00", 1.0), route.resolve_dial(self.DIAL_CFG, 1.0))
+        # Reject invalid values cleanly
+        for bad in ("turbo", "-0.1", "1.01", "nan", "inf", "-inf", "", True):
+            with self.assertRaises(SystemExit):
+                route.resolve_dial(self.DIAL_CFG, bad)
+
+    def test_target_cost_explicit_fallback_quota_penalty_and_missing_pools(self):
+        gem = {"cli": "agy", "model": "gemini", "pool": "Gemini", "cost": 0.15}
+        son = {"cli": "claude", "model": "sonnet"}  # no explicit cost, no pool -> defaultCostByCli["claude"] = 0.8
+        other = {"cli": "other", "model": "x"}  # unknown cli -> 0.5
+
+        # Full quota (100% left) -> 0 penalty
+        self.assertAlmostEqual(0.15, route.target_cost(gem, {"Gemini": 100.0}, self.DIAL_CFG))
+        # Low remaining quota: 30% left -> (100 - 30)/100 * 0.2 = 0.14 penalty -> 0.29
+        self.assertAlmostEqual(0.29, route.target_cost(gem, {"Gemini": 30.0}, self.DIAL_CFG))
+        # 90% left -> (100 - 90)/100 * 0.2 = 0.02 penalty -> 0.17 (less than 30% left)
+        self.assertAlmostEqual(0.17, route.target_cost(gem, {"Gemini": 90.0}, self.DIAL_CFG))
+        # Missing or empty pools (quota check failed) -> base cost only, no crash
+        self.assertAlmostEqual(0.15, route.target_cost(gem, None, self.DIAL_CFG))
+        self.assertAlmostEqual(0.15, route.target_cost(gem, {}, self.DIAL_CFG))
+        # Fallbacks and clamping
+        self.assertAlmostEqual(0.8, route.target_cost(son, {"Gemini": 50.0}, self.DIAL_CFG))
+        self.assertAlmostEqual(0.5, route.target_cost(other, None, self.DIAL_CFG))
+        high_base = {"cli": "agy", "model": "expensive", "pool": "Gemini", "cost": 0.95}
+        self.assertAlmostEqual(1.0, route.target_cost(high_base, {"Gemini": 10.0}, self.DIAL_CFG))
+
+    def test_learned_mode_weighs_cost_and_keeps_escalation_quality_only(self):
+        learned_cfg = {
+            **self.DIAL_CFG,
+            "learner": {"enabled": True, "alpha": 0.35, "ridge": 1.0, "prior": 0.75},
+        }
+        info = {"work": "feature", "tags": ["dotnet"], "files": 4.0}
+        # gemini (cost 0.15) scores 0.80, sonnet (cost 0.75) scores 0.88 (same sample count -> equal std)
+        records = (
+            [{"date": TODAY, "model": "gemini", "size": "M", "work": "feature",
+              "tags": ["dotnet"], "files_changed": 4, "repo": "app", "score": 0.80}] * 6
+            + [{"date": TODAY, "model": "sonnet", "size": "M", "work": "feature",
+                "tags": ["dotnet"], "files_changed": 4, "repo": "app", "score": 0.88}] * 6
+        )
+
+        # Under quality (0.0), higher-scoring sonnet wins
+        reasons_q, kinds_q = [], []
+        with mock.patch.object(route, "quota_remaining", return_value={"Gemini": 100.0}), \
+                mock.patch.object(route, "load_scores", return_value=records):
+            sz_q, tgt_q = route.select_target(learned_cfg, info, 1, reasons_q, kinds_q, repo="app", dial="quality")
+        self.assertEqual(("M", "sonnet"), (sz_q, tgt_q["model"]))
+        self.assertFalse(any("dial " in r for r in reasons_q))
+
+        # Under balanced (0.25) and save (0.50), cheaper gemini beats sonnet (0.60 cost gap * 0.25 = 0.15 > ~0.08 gap)
+        for mode in ("balanced", "save"):
+            reasons_m, kinds_m = [], []
+            with mock.patch.object(route, "quota_remaining", return_value={"Gemini": 100.0}), \
+                    mock.patch.object(route, "load_scores", return_value=records):
+                sz_m, tgt_m = route.select_target(learned_cfg, info, 1, reasons_m, kinds_m, repo="app", dial=mode)
+            self.assertEqual(("M", "gemini"), (sz_m, tgt_m["model"]))
+            self.assertNotIn("exploring", kinds_m)
+            self.assertTrue(any(f"dial {mode}" in r and "util=" in r for r in reasons_m))
+
+        # Quality escalation independence (1): all M models < escalateBelow (0.6) -> still escalates under save (1.0)
+        weak_m = (
+            [{"date": TODAY, "model": "gemini", "size": "M", "work": "feature",
+              "tags": ["dotnet"], "files_changed": 4, "repo": "app", "score": 0.25}] * 5
+            + [{"date": TODAY, "model": "sonnet", "size": "M", "work": "feature",
+                "tags": ["dotnet"], "files_changed": 4, "repo": "app", "score": 0.30}] * 5
+        )
+        reasons_esc, kinds_esc = [], []
+        with mock.patch.object(route, "quota_remaining", return_value={"Gemini": 100.0, "Claude": 100.0}), \
+                mock.patch.object(route, "load_scores", return_value=weak_m):
+            sz_esc, _ = route.select_target(learned_cfg, info, 1, reasons_esc, kinds_esc, repo="app", dial="1.0")
+        self.assertEqual("L", sz_esc)
+        self.assertIn("escalated", kinds_esc)
+
+        # Quality escalation independence (2): high-cost model has raw mean >= 0.6 (~0.75), even though
+        # mean - 1.0 * 0.75 = 0.0 < 0.6 -> must NOT trigger spurious escalation
+        solid_expensive = (
+            [{"date": TODAY, "model": "gemini", "size": "M", "work": "feature",
+              "tags": ["dotnet"], "files_changed": 4, "repo": "app", "score": 0.30}] * 5
+            + [{"date": TODAY, "model": "sonnet", "size": "M", "work": "feature",
+                "tags": ["dotnet"], "files_changed": 4, "repo": "app", "score": 0.78}] * 5
+        )
+        reasons_no_esc, kinds_no_esc = [], []
+        with mock.patch.object(route, "quota_remaining", return_value={"Gemini": 100.0, "Claude": 100.0}), \
+                mock.patch.object(route, "load_scores", return_value=solid_expensive):
+            sz_no_esc, _ = route.select_target(learned_cfg, info, 1, reasons_no_esc, kinds_no_esc, repo="app", dial="1.0")
+        self.assertEqual("M", sz_no_esc)
+        self.assertNotIn("escalated", kinds_no_esc)
+
+    def test_legacy_mode_pick_best_weighs_cost_unscored_and_raw_avg_escalation(self):
+        legacy_cfg = {**self.DIAL_CFG, "learner": {"enabled": False}}
+        # gemini (cost 0.15) avg 0.80 vs sonnet (cost 0.75) avg 0.88
+        records = [score("gemini", 0.80)] * 3 + [score("sonnet", 0.88)] * 3
+
+        reasons_q, kinds_q = [], []
+        with mock.patch.object(route, "quota_remaining", return_value={"Gemini": 100.0}), \
+                mock.patch.object(route, "load_scores", return_value=records):
+            sz_q, tgt_q = route.select_target(legacy_cfg, INFO, 1, reasons_q, kinds_q, dial="quality")
+        self.assertEqual(("M", "sonnet"), (sz_q, tgt_q["model"]))
+
+        reasons_b, kinds_b = [], []
+        with mock.patch.object(route, "quota_remaining", return_value={"Gemini": 100.0}), \
+                mock.patch.object(route, "load_scores", return_value=records):
+            sz_b, tgt_b = route.select_target(legacy_cfg, INFO, 1, reasons_b, kinds_b, dial="balanced")
+        self.assertEqual(("M", "gemini"), (sz_b, tgt_b["model"]))
+        self.assertTrue(any("best score 0.80" in r for r in reasons_b))
+        self.assertTrue(any("dial balanced" in r for r in reasons_b))
+
+        # Unscored targets: cost_weight > 0 picks lowest-cost target; cost_weight == 0 picks first in config order
+        rev_targets = [
+            {"cli": "claude", "model": "sonnet", "cost": 0.75},
+            {"cli": "agy", "model": "gemini", "cost": 0.15},
+        ]
+        t0, avg0, _, _ = route.pick_best(rev_targets, [], "M", INFO, legacy_cfg, costs=[0.75, 0.15], cost_weight=0.0)
+        self.assertEqual("sonnet", t0["model"])
+        self.assertIsNone(avg0)
+        t1, avg1, _, _ = route.pick_best(rev_targets, [], "M", INFO, legacy_cfg, costs=[0.75, 0.15], cost_weight=0.25)
+        self.assertEqual("gemini", t1["model"])
+        self.assertIsNone(avg1)
+
+        # Raw avg preserved for escalation: expensive model with avg 0.70 (>= 0.6) does NOT escalate even at w=1.0
+        ok_exp = [score("gemini", 0.65)] * 3 + [score("sonnet", 0.70)] * 3
+        reasons_ne, kinds_ne = [], []
+        with mock.patch.object(route, "quota_remaining", return_value={"Gemini": 100.0, "Claude": 100.0}), \
+                mock.patch.object(route, "load_scores", return_value=ok_exp):
+            sz_ne, _ = route.select_target(legacy_cfg, INFO, 1, reasons_ne, kinds_ne, dial="1.0")
+        self.assertEqual("M", sz_ne)
+        self.assertNotIn("escalated", kinds_ne)
+
+    def test_cmd_dial_persists_mode_and_pipeline_forwards_dial(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            cfg_path = data_dir / "routing.json"
+            with mock.patch.object(route, "DATA", data_dir), \
+                    mock.patch.object(route, "CONFIG", cfg_path):
+                # Reading current dial without user routing.json
+                cfg = json.loads(route.DEFAULT_CONFIG.read_text(encoding="utf-8"))
+                out_read = io.StringIO()
+                with contextlib.redirect_stdout(out_read):
+                    route.cmd_dial(mock.Mock(value=None), cfg)
+                self.assertIn("dial: balanced (weight 0.25)", out_read.getvalue())
+                self.assertIn("presets:", out_read.getvalue())
+
+                # Setting dial when routing.json does not exist yet creates it from DEFAULT_CONFIG
+                out_set = io.StringIO()
+                with contextlib.redirect_stdout(out_set):
+                    route.cmd_dial(mock.Mock(value="save"), cfg)
+                self.assertTrue(cfg_path.is_file())
+                saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertEqual("save", saved["dial"]["mode"])
+                self.assertIn("routes", saved)
+
+                # Preserve custom user overrides on subsequent dial updates
+                saved["notify"] = {"enabled": False}
+                cfg_path.write_text(json.dumps(saved), encoding="utf-8")
+                loaded = route.load_config()
+                self.assertEqual(("save", 0.5), route.resolve_dial(loaded))
+
+                with contextlib.redirect_stdout(io.StringIO()):
+                    route.cmd_dial(mock.Mock(value="0.4"), loaded)
+                saved2 = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertAlmostEqual(0.4, saved2["dial"]["mode"])
+                self.assertEqual({"enabled": False}, saved2["notify"])
+
+            # pipeline.py --dial forwards dial override to route_plan
+            repo = Path(tmp) / "repo"
+            (repo / ".plans").mkdir(parents=True)
+            plan = repo / ".plans" / "dial-task.md"
+            plan.write_text("## Effort\n- Size: M\n- Risk: low\n- Work: feature\n", encoding="utf-8")
+            route_calls = []
+
+            def fake_route_plan(p, c, escalate=False, forced=None, dial=None):
+                route_calls.append(dial)
+                return {"size": "M", "target": {"cli": "agy", "model": "gemini"}, "reasons": ["dial save"]}
+
+            def fake_git(args, cwd=None):
+                if args[:2] == ["rev-parse", "--show-toplevel"]:
+                    return str(repo)
+                if args[:2] == ["worktree", "add"]:
+                    Path(args[2]).mkdir(parents=True, exist_ok=True)
+                return ""
+
+            argv = ["pipeline.py", str(plan), "--base", "master", "--dry-run", "--dial", "save"]
+            with mock.patch.object(sys, "argv", argv), \
+                    mock.patch.object(pipeline, "load_config", return_value=FIX_CFG), \
+                    mock.patch.object(pipeline, "doctor", return_value=([], [])), \
+                    mock.patch.object(pipeline, "route_plan", side_effect=fake_route_plan), \
+                    mock.patch.object(pipeline, "ensure_plans_excluded"), \
+                    mock.patch.object(pipeline, "git", side_effect=fake_git), \
+                    mock.patch.object(pipeline, "add_recalled_learnings"), \
+                    mock.patch.object(pipeline, "add_memory_decisions"), \
+                    mock.patch.object(pipeline.tips, "append_to_plan"), \
+                    mock.patch.object(pipeline, "implementer_argv", return_value=["agy", "go"]), \
+                    mock.patch("sys.stdout", mock.MagicMock()):
+                pipeline.main()
+            self.assertEqual(["save"], route_calls)
+
+            # route.py main() --dial and dial subcommand CLI wiring
+            route_plan_calls = []
+
+            def fake_cmd_route_plan(p, c, escalate, forced, dial=None):
+                route_plan_calls.append(dial)
+                return {"size": "M", "target": {"cli": "agy", "model": "gemini"}, "reasons": ["ok"], "command": "agy"}
+
+            with mock.patch.object(sys, "argv", ["route.py", "route", str(plan), "--dial", "balanced"]), \
+                    mock.patch.object(route, "load_config", return_value=self.DIAL_CFG), \
+                    mock.patch.object(route, "route_plan", side_effect=fake_cmd_route_plan), \
+                    mock.patch("sys.stdout", mock.MagicMock()):
+                route.main()
+            self.assertEqual(["balanced"], route_plan_calls)
+
+    def test_claude_tokens_saved_estimation_and_stats_dashboard_rendering(self):
+        # Legacy claude record without "cli", agy hosted claude model (offloaded!), failed offloaded task,
+        # size M with Claude avg, size S without Claude avg (falls back to overall Claude avg)
+        records = [
+            {"date": TODAY, "size": "M", "model": "claude-sonnet-5-5", "result": "pass", "score": 1.0,
+             "tokens": 10000, "rounds": 0},  # legacy missing cli -> is_claude_record True
+            {"date": TODAY, "size": "L", "cli": "claude", "model": "claude-sonnet-5-5", "result": "pass",
+             "score": 1.0, "tokens": 30000, "rounds": 0},  # overall claude avg = (10000 + 30000) / 2 = 20000
+            {"date": TODAY, "size": "M", "cli": "agy", "model": "gemini-4-carbon-medium", "result": "pass",
+             "score": 1.0, "tokens": 8000, "rounds": 0},  # passed M -> saves M claude avg (10000)
+            {"date": TODAY, "size": "S", "cli": "agy", "model": "claude-sonnet-5-5-high", "result": "pass",
+             "score": 0.9, "tokens": 5000, "rounds": 0},  # cli=agy (not claude!), size S has no claude avg -> overall avg (20000)
+            {"date": TODAY, "size": "M", "cli": "agy", "model": "gemini-4-carbon-medium", "result": "fail",
+             "score": 0.0, "tokens": 9000, "rounds": 2},  # failed offloaded -> counted in offloaded_total, NOT saved
+        ]
+        savings = route.claude_tokens_saved(records)
+        self.assertEqual(2, savings["offloaded_passed"])
+        self.assertEqual(3, savings["offloaded_total"])
+        self.assertEqual(2, savings["claude_tasks"])
+        self.assertEqual(5, savings["total_tasks"])
+        self.assertAlmostEqual(40.0, savings["offload_pct"])
+        self.assertAlmostEqual(40000.0, savings["claude_tokens"])
+        self.assertAlmostEqual(30000.0, savings["saved_tokens"])
+        self.assertAlmostEqual(20000.0, savings["by_size"]["S"]["saved_tokens"])
+        self.assertIsNone(savings["by_size"]["S"]["claude_avg"])
+        self.assertAlmostEqual(10000.0, savings["by_size"]["M"]["saved_tokens"])
+        self.assertAlmostEqual(10000.0, savings["by_size"]["M"]["claude_avg"])
+
+        # Zero Claude records fallback: uses passed offloaded record's own tokens (or 0.0 if None)
+        no_claude = [
+            {"date": TODAY, "size": "S", "cli": "agy", "model": "gemini", "result": "pass", "tokens": 4500},
+            {"date": TODAY, "size": "M", "cli": "agy", "model": "gemini", "result": "pass", "tokens": None},
+        ]
+        s_fallback = route.claude_tokens_saved(no_claude)
+        self.assertAlmostEqual(4500.0, s_fallback["saved_tokens"])
+        self.assertEqual(2, s_fallback["offloaded_passed"])
+
+        # Render in cmd_stats and cmd_dashboard
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            dash_file = data_dir / "dashboard.html"
+            stats_out = io.StringIO()
+            with mock.patch.object(route, "DATA", data_dir), \
+                    mock.patch.object(route, "DASHBOARD", dash_file), \
+                    mock.patch.object(route, "load_scores", return_value=records), \
+                    mock.patch.object(route, "quota_remaining", return_value={"Gemini": 80.0}):
+                with contextlib.redirect_stdout(stats_out):
+                    route.cmd_stats(mock.Mock(), self.DIAL_CFG)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    route.cmd_dashboard(mock.Mock(), self.DIAL_CFG)
+            txt = stats_out.getvalue()
+            self.assertIn("claude savings", txt)
+            self.assertIn("dial: balanced (weight 0.25)", txt)
+            self.assertIn("30,000", txt)
+            html_txt = dash_file.read_text(encoding="utf-8")
+            self.assertIn("<h2>Claude savings &amp; dial</h2>", html_txt)
+            self.assertIn("balanced", html_txt)
+            self.assertIn("30,000", html_txt)
 
 
 if __name__ == "__main__":

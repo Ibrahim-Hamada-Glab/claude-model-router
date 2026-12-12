@@ -409,7 +409,7 @@ def last_line(run):
     return (run["stderr"] or run["response"].strip() or "no output").splitlines()[-1][:FIELD_LIMIT]
 
 
-def escalated_target(cfg, worktree_plan, current, forced):
+def escalated_target(cfg, worktree_plan, current, forced, dial=None):
     """Target for the last fix round: one size up, unless the model was forced or the size is already the top."""
     sizes = cfg["sizes"]
     if forced:
@@ -418,7 +418,7 @@ def escalated_target(cfg, worktree_plan, current, forced):
     if plan_info(worktree_plan.read_text(encoding="utf-8-sig"))["routed_size"] == sizes[-1]:
         print(f"escalation skipped: already size {sizes[-1]}")
         return current
-    return route_plan(worktree_plan, cfg, escalate=True)["target"]
+    return route_plan(worktree_plan, cfg, escalate=True, dial=dial)["target"]
 
 
 def fix_round(cfg, worktree, worktree_plan, target, round_number, base, kind="fail"):
@@ -486,6 +486,7 @@ def main():
     parser.add_argument("--base", required=True, help="branch/commit the work starts from (the plan's Base)")
     parser.add_argument("--dry-run", action="store_true", help="stop before starting the model")
     parser.add_argument("--target", help="force <cli>:<model>, e.g. claude:claude-opus-5-5 (scored as forced, no fallback)")
+    parser.add_argument("--dial", help="quality/cost dial: quality, balanced, save, or 0.0-1.0")
     args = parser.parse_args()
 
     cfg = load_config()
@@ -521,7 +522,8 @@ def run(args, cfg):
         sys.exit("doctor failed, nothing started:\n" + "\n".join(f"  - {e}" for e in errors))
 
     forced = parse_target(args.target, cfg) if args.target else None
-    routed = route_plan(plan, cfg, forced=forced)
+    dial = getattr(args, "dial", None)
+    routed = route_plan(plan, cfg, forced=forced, dial=dial)
     print(f"routed {routed['size']}: {routed['target']['cli']} / {routed['target']['model']} "
           f"({'; '.join(routed['reasons'])})")
 
@@ -625,7 +627,7 @@ def run(args, cfg):
     while review["verdict"] in ("FAIL", "BUILD_FAIL", "TEST_FAIL") and round_number < MAX_FIX_ROUNDS:
         round_number += 1
         last_round = round_number == MAX_FIX_ROUNDS
-        round_target = escalated_target(cfg, worktree_plan, target, forced) if last_round else target
+        round_target = escalated_target(cfg, worktree_plan, target, forced, dial=dial) if last_round else target
         escalated = escalated or round_target != target
         result = fix_round(cfg, worktree, worktree_plan, round_target, round_number, args.base)
         if result is None:
