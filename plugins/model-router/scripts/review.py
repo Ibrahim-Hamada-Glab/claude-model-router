@@ -34,6 +34,8 @@ BASELINE_FOLDER = "baseline"
 BASELINE_CACHE = "baseline.json"
 # Ignored folders a fresh base worktree lacks; a base failure next to them may only mean "not installed there"
 DEPENDENCY_DIRS = {"node_modules", ".venv", "venv"}
+# How deep to look for DEPENDENCY_DIRS inside another ignored folder; deeper or under .git is not searched
+DEPENDENCY_SEARCH_DEPTH = 3
 MAX_DIFF_CHARS = 200_000
 MAX_FIX_ROUNDS = 2
 READ_ONLY_TOOLS = "Read,Grep,Glob"
@@ -213,18 +215,23 @@ def read_baseline_cache():
 def dependency_folders(repo):
     """Ignored dependency folders (DEPENDENCY_DIRS, at any depth) in the checkout under review. git lists only the
     topmost ignored folder (an ignored build/ hides build/node_modules), so other ignored folders are searched too."""
-    out = git_quiet(["ls-files", "--others", "--ignored", "--exclude-standard", "--directory"], repo) or ""
+    # -z: paths come unquoted (no "caf\303\251/" for non-ASCII names), NUL separated
+    out = git_quiet(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"], repo) or ""
     found = []
-    for entry in (line.strip("/") for line in out.splitlines() if line.endswith("/")):
+    for entry in (path.strip("/") for path in out.split("\0") if path.endswith("/")):
         if DEPENDENCY_DIRS & set(entry.split("/")):
             found.append(entry + "/")
             continue
-        for folder, subfolders, _ in os.walk(Path(repo) / entry):
+        top = Path(repo) / entry
+        for folder, subfolders, _ in os.walk(top):
             hits = DEPENDENCY_DIRS.intersection(subfolders)
             if hits:
                 found.append(Path(folder, sorted(hits)[0]).relative_to(repo).as_posix() + "/")
                 break
-    return found
+            depth = len(Path(folder).relative_to(top).parts)
+            subfolders[:] = [] if depth >= DEPENDENCY_SEARCH_DEPTH else [d for d in subfolders if d != ".git"]
+    # git can list both a folder holding only ignored files and the ignored folder inside it: one entry each
+    return list(dict.fromkeys(found))
 
 
 def save_baseline(key, passed):
