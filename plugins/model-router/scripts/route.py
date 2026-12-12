@@ -83,6 +83,7 @@ def plan_info(text):
     return {
         "planned_size": (field(effort, "Size") or "").upper(),
         "risk": (field(effort, "Risk") or "").lower(),
+        "files": number(field(effort, "Files")),
         "work": (field(effort, "Work") or "").lower(),
         "tags": sorted(t for t in tags if t),
         "routed_size": (field(routing, "Routed size") or "").upper(),
@@ -265,7 +266,7 @@ def route_plan(plan, cfg, escalate=False, forced=None):
         reasons.append("forced by --target")
         kinds = [FORCED_KIND]
     else:
-        size, target = select_target(cfg, info, level, reasons, kinds)
+        size, target = select_target(cfg, info, level, reasons, kinds, repo=repo_name(plan))
 
     prompt = cfg["prompt"].format(plan=plan.as_posix())
     command = cfg["clis"][target["cli"]].format(model=target["model"], prompt=prompt)
@@ -277,11 +278,14 @@ def route_plan(plan, cfg, escalate=False, forced=None):
     return {"size": size, "target": target, "reasons": reasons, "command": command}
 
 
-def select_target(cfg, info, level, reasons, kinds):
+def select_target(cfg, info, level, reasons, kinds, repo=None):
     """Size and target by exploration, best score, escalation and quota; appends to reasons and kinds."""
     sizes = cfg["sizes"]
     pools = quota_remaining(cfg)
     records = routing_records(load_scores())
+    learned = bool((cfg.get("learner") or {}).get("enabled", False))
+    if learned:
+        import learner
     while True:
         level = min(level, len(sizes) - 1)
         size = sizes[level]
@@ -290,6 +294,41 @@ def select_target(cfg, info, level, reasons, kinds):
             reasons.append("no target with enough quota, last route as fallback")
             kinds.append("fallback")
             return size, cfg["routes"][size][-1]
+        if learned:
+            winner, winner_pred, is_exploring, best_mean_target, best_mean_pred = learner.pick_learned(
+                targets, records, size, info, repo, cfg)
+            min_samples = cfg["scoring"]["minSamples"]
+            all_confident = all(
+                sum(1 for r in records if r.get("model") == t["model"] and r.get("size") == size) >= min_samples
+                for t in targets
+            )
+            if (level < len(sizes) - 1
+                    and all_confident
+                    and best_mean_pred["mean"] < cfg["scoring"]["escalateBelow"]):
+                reasons.append(
+                    f"{best_mean_target['model']} predicted {best_mean_pred['mean']:.2f} "
+                    f"(±{best_mean_pred['std']:.2f}, n={best_mean_pred['n']}) on {size}, up one size"
+                )
+                level += 1
+                if "escalated" not in kinds:
+                    kinds.append("escalated")
+                continue
+            if is_exploring:
+                if "exploring" not in kinds:
+                    kinds.append("exploring")
+                reasons.append(
+                    f"exploring {winner['model']} (pred {winner_pred['mean']:.2f}±{winner_pred['std']:.2f}, "
+                    f"ucb {winner_pred['ucb']:.2f}, n={winner_pred['n']})"
+                )
+            else:
+                reasons.append(
+                    f"learned {winner_pred['mean']:.2f}±{winner_pred['std']:.2f} "
+                    f"(ucb {winner_pred['ucb']:.2f}, n={winner_pred['n']})"
+                )
+            pool = winner.get("pool")
+            if pool:
+                reasons.append(f"{pool} {pools[pool]:.0f}% left")
+            return size, winner
         explore = pick_unscored(cfg, size, targets, records)
         if explore:
             reasons.append(f"exploring {explore['model']} (fewer than {cfg['scoring']['minSamples']} scores)")

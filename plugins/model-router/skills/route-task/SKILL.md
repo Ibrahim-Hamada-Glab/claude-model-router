@@ -30,10 +30,14 @@ Scripts: `R="${CLAUDE_PLUGIN_ROOT}/scripts"`. Config: `~/.claude/plugins/data/mo
    `--size M` only for 3-5 files. Never use it for debugging, investigations or anything needing back-and-forth; never for
    L/XL (write a handoff plan instead). Relay the result like a pipeline run.
 4. Routing logic (for explaining results): risk high bumps one size. A size's models are its `routes` plus `candidates`
-   with enough quota (25% in `agy usage`; Claude has no pool). Every 5th task of a size goes to one of them with <3 scores,
-   so no model stays unknown. Otherwise the highest decayed score (60-day half-life, most specific match with >=3 samples:
-   size+work+tag, then size+work, then size) wins; with no scores yet, the first in config order. If the winner scores
-   below 0.6, an unscored model of that size is tried first, else the task moves up one size. `--target <cli>:<model>` (route.py route / pipeline.py) skips all of this:
+   with enough quota (25% in `agy usage`; Claude has no pool). By default (`learner.enabled: true`), a pure-Python
+   contextual LinUCB learner (`learner.py`) fits time-decayed (60-day half-life) ridge regression per model over size,
+   work type, tag overlap, repo match, and file count, picking the highest upper confidence bound (`mean + alpha * std`,
+   config order breaks ties). It explores where uncertainty is high (`route_kind: exploring`) and stops exploring models
+   proven weak; if every available model at the size has `>= minSamples` (3) scores and the best predicted mean is below
+   `escalateBelow` (0.6), the task escalates one size up (trying any unscored model at that size first). Setting
+   `"learner": {"enabled": false}` restores legacy fixed rules (explore every 5th task with <3 scores, else highest
+   decayed average on size+work+tag -> size+work -> size). `--target <cli>:<model>` (route.py route / pipeline.py) skips all of this:
    the run is scored with route kind `forced`, shown in stats, but never used to pick or skip a model; pipeline uses no fallback.
 5. Review ("review <task>", or after a manual run):
    a. `review.py` runs the plan's `- Build:` command first (or the first backticked build command in the plan). A failed build
