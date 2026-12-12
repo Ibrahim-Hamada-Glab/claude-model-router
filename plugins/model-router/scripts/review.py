@@ -92,7 +92,7 @@ One line each. Omit if empty.
 
 Last line, exactly: VERDICT: PASS; BUGS: <number of confirmed findings>
 or:                 VERDICT: FAIL; BUGS: <number of confirmed findings>
-PASS only when no checklist item is NOT MET and there is no confirmed high-severity finding.
+PASS only when no checklist item is NOT MET and there is no confirmed high- or medium-severity finding.
 """
 
 
@@ -211,9 +211,20 @@ def read_baseline_cache():
 
 
 def dependency_folders(repo):
-    """Ignored dependency folders (DEPENDENCY_DIRS, at any depth) in the checkout under review."""
+    """Ignored dependency folders (DEPENDENCY_DIRS, at any depth) in the checkout under review. git lists only the
+    topmost ignored folder (an ignored build/ hides build/node_modules), so other ignored folders are searched too."""
     out = git_quiet(["ls-files", "--others", "--ignored", "--exclude-standard", "--directory"], repo) or ""
-    return [line for line in out.splitlines() if DEPENDENCY_DIRS & set(line.strip("/").split("/"))]
+    found = []
+    for entry in (line.strip("/") for line in out.splitlines() if line.endswith("/")):
+        if DEPENDENCY_DIRS & set(entry.split("/")):
+            found.append(entry + "/")
+            continue
+        for folder, subfolders, _ in os.walk(Path(repo) / entry):
+            hits = DEPENDENCY_DIRS.intersection(subfolders)
+            if hits:
+                found.append(Path(folder, sorted(hits)[0]).relative_to(repo).as_posix() + "/")
+                break
+    return found
 
 
 def save_baseline(key, passed):
@@ -225,9 +236,17 @@ def save_baseline(key, passed):
             return
         cache = read_baseline_cache()
         cache[key] = {"passed": passed, "at": datetime.now().isoformat(timespec="seconds")}
-        temp = path.with_name(path.name + ".tmp")
-        temp.write_text(json.dumps(cache, indent=2), encoding="utf-8")
-        os.replace(temp, path)
+        try:
+            fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".baseline-", suffix=".json")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+                    f.write(json.dumps(cache, indent=2))
+                repo_commands.with_sharing_retries(lambda: os.replace(temp, path))
+            except BaseException:
+                os.unlink(temp)
+                raise
+        except OSError as error:
+            print(f"warning: cannot write {path}: {error}; baseline answer not cached", file=sys.stderr)
 
 
 def baseline_passes(command, repo, base, timeout):

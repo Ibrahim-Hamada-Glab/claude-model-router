@@ -136,7 +136,7 @@ def try_lock(fd):
         raise
 
 
-def unlock(fd):
+def unlock(fd, lock):
     try:
         if sys.platform == "win32":
             os.lseek(fd, 0, os.SEEK_SET)
@@ -144,7 +144,7 @@ def unlock(fd):
         else:
             fcntl.flock(fd, fcntl.LOCK_UN)
     except OSError as error:
-        print(f"warning: cannot unlock {REPOS}: {error}", file=sys.stderr)
+        print(f"warning: cannot unlock {lock}: {error}", file=sys.stderr)
 
 
 @contextmanager
@@ -176,7 +176,7 @@ def locked(target=None, skipped="command not remembered"):
         try:
             yield True
         finally:
-            unlock(fd)
+            unlock(fd, lock)
     finally:
         os.close(fd)
 
