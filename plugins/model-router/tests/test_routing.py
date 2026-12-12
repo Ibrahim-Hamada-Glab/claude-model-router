@@ -2137,7 +2137,57 @@ class LeanSessionTests(unittest.TestCase):
     def test_needs_line_is_parsed(self):
         effort = "# t\n\n## Effort\n- Size: S\n- Needs: `MCP`, skills\n"
         self.assertEqual(["mcp", "skills"], route.plan_info(effort)["needs"])
+        self.assertEqual(["no mcp"], route.plan_info("# t\n\n## Effort\n- Needs: no mcp\n")["needs"])
         self.assertEqual([], route.plan_info("# t\n\n## Effort\n- Size: S\n")["needs"])
+
+    def run_pipeline_with_needs(self, needs_line):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = root / "main" / ".plans" / "t.md"
+            plan.parent.mkdir(parents=True)
+            plan.write_text("# t\n\n## Effort\n- Size: M\n" + needs_line + "\n## Routing\n- Routed size: M\n"
+                            "- CLI: claude\n- Model: claude-sonnet-5-5\n", encoding="utf-8")
+            (root / "main-t").mkdir()
+            base = ContainerTests.CONTAINER_CFG
+            cfg = {**base, "headless": {**base["headless"], "claude": [
+                "claude", "-p", "--strict-mcp-config", "--disable-slash-commands", "{prompt}"]}}
+
+            def fake_git(args, cwd):
+                if args[:2] == ["rev-parse", "--show-toplevel"]:
+                    return str(root / "main")
+                return "1" if args[:2] == ["rev-list", "--count"] else ""
+
+            ok = {"timeout": False, "returncode": 0, "stderr": "", "response": "done", "data": {}, "seconds": 5,
+                  "tokens": 100}
+            stop = {"verdict": "BASELINE_FAIL", "bugs": 0, "files": 1, "lines": 5, "reviewer": "build",
+                    "first_confirmed": "x"}
+            seen = []
+            args = mock.Mock(plan=str(plan), base="master", dry_run=False, target=None)
+            routed = {"size": "M", "target": {"cli": "claude", "model": "claude-sonnet-5-5"}, "reasons": ["ok"]}
+            with mock.patch.object(pipeline, "git", side_effect=fake_git), \
+                    mock.patch.object(pipeline, "doctor", return_value=([], [])), \
+                    mock.patch.object(pipeline, "route_plan", return_value=routed), \
+                    mock.patch.object(pipeline, "ensure_plans_excluded"), \
+                    mock.patch.object(pipeline, "add_recalled_learnings"), \
+                    mock.patch.object(pipeline, "add_memory_decisions"), \
+                    mock.patch.object(pipeline.tips, "append_to_plan"), \
+                    mock.patch.object(pipeline, "implementer_argv",
+                                      side_effect=lambda c, t, p: seen.append(c["headless"]["claude"]) or ["claude"]), \
+                    mock.patch.object(pipeline, "run_implementer", return_value=ok), \
+                    mock.patch.object(pipeline, "run_review", return_value=stop), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                pipeline.run(args, cfg)
+        return seen[0], out.getvalue()
+
+    def test_pipeline_with_needs_mcp_runs_the_implementer_with_mcp(self):
+        argv, out = self.run_pipeline_with_needs("- Needs: mcp\n")
+        self.assertNotIn("--strict-mcp-config", argv)
+        self.assertIn("plan needs MCP", out)
+
+    def test_pipeline_warns_on_unknown_needs_and_stays_lean(self):
+        argv, out = self.run_pipeline_with_needs("- Needs: no mcp\n")
+        self.assertIn("--strict-mcp-config", argv)
+        self.assertIn("unknown '- Needs:' value(s) ignored: no mcp", out)
 
     def test_claude_implementer_loads_no_mcp_or_skills(self):
         argv = route.load_config()["headless"]["claude"]

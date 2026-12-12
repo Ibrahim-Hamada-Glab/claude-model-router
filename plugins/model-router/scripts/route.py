@@ -150,7 +150,9 @@ def plan_info(text):
         "routed_at": field_line(routing, "Routed at"),
         "build": build_command(text, effort),
         "test": field_line(effort, "Test"),
-        "needs": sorted(t for t in re.split(r"[,\s]+", (field_line(effort, "Needs") or "").replace("`", "").lower()) if t),
+        # Comma-separated items kept whole, so "no mcp" stays one (unknown) item and never turns MCP on
+        "needs": sorted(t.strip() for t in (field_line(effort, "Needs") or "").replace("`", "").lower().split(",")
+                        if t.strip()),
     }
 
 

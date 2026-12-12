@@ -165,6 +165,7 @@ def ensure_plans_excluded(repo):
 
 # Lean implementer flags from routing.json (no MCP servers, no skills); a plan with '- Needs: mcp' runs without them
 LEAN_IMPLEMENTER_FLAGS = ("--strict-mcp-config", "--disable-slash-commands")
+KNOWN_NEEDS = ("mcp",)
 
 
 def with_mcp(cfg):
@@ -563,9 +564,14 @@ def run(args, cfg):
     worktree_plan.parent.mkdir(exist_ok=True)
     shutil.copyfile(plan, worktree_plan)
     info = plan_info(worktree_plan.read_text(encoding="utf-8-sig"))
-    if "mcp" in info.get("needs", []):
+    needs = info.get("needs", [])
+    unknown = [n for n in needs if n not in KNOWN_NEEDS]
+    if unknown:
+        print(f"warning: unknown '- Needs:' value(s) ignored: {', '.join(unknown)} (supported: {', '.join(KNOWN_NEEDS)})")
+    if "mcp" in needs:
         cfg = with_mcp(cfg)
-        print("plan needs MCP: the Claude implementer loads MCP servers and skills")
+        print("plan needs MCP: a Claude implementer (first run, fallback or fix round) loads MCP servers and skills; "
+              "agy runs are unchanged")
     add_recalled_learnings(repo, worktree_plan, info["tags"])
     add_memory_decisions(repo, worktree_plan, info["tags"])
     # Same repo and parsed model keys that review.py saves tips under
