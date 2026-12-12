@@ -147,7 +147,9 @@ def add_memory_decisions(repo, plan, tags):
 # Every implementer prompt ends with this, so what the model worked out mid-run reaches the run's learning record
 LEARNED_ASK = (" End your final message with one line starting 'Learned:' and one concrete thing a later task in this"
                " repo should know (a command, a trap, a pattern), or 'Learned: none'.")
-LEARNED_RE = re.compile(r"^\W*learned\W*:\s*(.+?)\s*$", re.I | re.M)
+LEARNED_RE = re.compile(r"^\W*learned\W*:[\s*_]*(.+?)\s*$", re.I | re.M)
+# "none", "None (nothing new)", "N/A", "nothing": no lesson
+NO_LESSON_RE = re.compile(r"^(none|n/?a|nothing)\b", re.I)
 
 
 def pipeline_prompt(cfg, key, **values):
@@ -157,8 +159,10 @@ def pipeline_prompt(cfg, key, **values):
 def learned_line(response):
     """The last 'Learned:' line of an implementer's final message, or None (missing or 'none')."""
     found = LEARNED_RE.findall(response or "")
-    note = found[-1].strip(" *`.") if found else ""
-    return None if not note or note.lower() == "none" else note
+    # Markdown bold/italic markers and one final period go; backticks stay, so inline code survives
+    note = found[-1].strip(" *_") if found else ""
+    note = note[:-1] if note.endswith(".") and not note.endswith("..") else note
+    return None if not note or NO_LESSON_RE.match(note) else note
 
 
 def record_learning(repo, info, outcome, worked, failed, approach, learned=None):
@@ -507,7 +511,8 @@ def fix_round(cfg, worktree, worktree_plan, target, round_number, base, kind="fa
     if run["returncode"] != 0 or commits == 0:
         print(f"{label} {round_number} stopped: exit {run['returncode']}, {commits} new commits ({last_line(run)})")
         return None
-    return run_review(worktree_plan, base, round_number, **({"score": False} if kind == "bugs" else {}))
+    review = run_review(worktree_plan, base, round_number, **({"score": False} if kind == "bugs" else {}))
+    return {**review, "learned": learned_line(run["response"])}
 
 
 def main():
@@ -672,7 +677,7 @@ def run(args, cfg):
             print(record_score(worktree_plan, "fail", 0, 0, cfg))
             record_learning(repo, info, "failure", "none",
                             f"{target['model']} exited {run['returncode']} with {commits} commits: {last_line(run)}",
-                            approach)
+                            approach, learned_line(run["response"]))
             sys.exit(f"implementer failed (exit {run['returncode']}, {commits} commits); worktree kept at {worktree}\n"
                      f"{run['stderr'][-800:]}\n{run['response'][-800:]}")
         break
@@ -680,6 +685,7 @@ def run(args, cfg):
         sys.exit("no implementer could run (nothing scored):\n" + "\n".join(f"  - {p}" for p in setup_problems)
                  + f"\nworktree kept at {worktree}")
 
+    learned = learned_line(run["response"])  # a later round's lesson replaces it
     review = run_review(worktree_plan, args.base, 0)
     round_number, escalated = 0, False
     while review["verdict"] in ("FAIL", "BUILD_FAIL", "TEST_FAIL") and round_number < MAX_FIX_ROUNDS:
@@ -692,6 +698,7 @@ def run(args, cfg):
             print(f"fix rounds stopped, nothing more scored; worktree kept at {worktree}, fix it manually")
             break
         review = result
+        learned = result.get("learned") or learned
         print(f"fix round {round_number} by {round_target['cli']}/{round_target['model']}: {review['verdict']}")
     bug_fix = False
     if review["verdict"] == "PASS" and review.get("serious_bugs", 0) > 0:
@@ -702,6 +709,7 @@ def run(args, cfg):
         else:
             bug_fix = True
             review = fixed
+            learned = fixed.get("learned") or learned
             print(f"bug-fix round: {before} -> {review.get('serious_bugs', 0)} Medium+ bugs")
     verdict = review["verdict"]
     if verdict == "BASELINE_FAIL":
@@ -714,7 +722,7 @@ def run(args, cfg):
         repo, info, "success" if passed_clean else "partial" if verdict == "PASS" else "failure",
         f"{info['model']} passed independent review ({review['reviewer']}); "
         f"{review['files']} files, {review['lines']} lines" if verdict == "PASS" else "none",
-        review["first_confirmed"] or "none", approach, learned_line(run["response"]))
+        review["first_confirmed"] or "none", approach, learned)
     print(f"\npipeline done: {verdict} after {round_number} fix rounds{', bug-fix round' if bug_fix else ''}. Work is on branch {branch} in {worktree}; merge it when you are happy.")
     return verdict, f"branch {branch}, {round_number} fix rounds" + (", bug-fix round" if bug_fix else "")
 

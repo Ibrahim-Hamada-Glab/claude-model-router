@@ -1674,7 +1674,7 @@ class ContainerTests(unittest.TestCase):
             with mock.patch.object(pipeline, "git", side_effect=["abc", "1"]),                     mock.patch.object(container, "docker_status", return_value=None),                     mock.patch.object(container, "commit_all", return_value=1) as commit_all,                     mock.patch.object(container, "stop") as stop,                     mock.patch.object(pipeline, "run_implementer", return_value=ok_run) as runner,                     mock.patch.object(pipeline, "run_review", return_value={"verdict": "PASS"}):
                 res = pipeline.fix_round(self.CONTAINER_CFG, self.root, plan,
                                          {"cli": "agy", "model": "gemini-4-carbon-medium"}, 1, "master")
-        self.assertEqual({"verdict": "PASS"}, res)
+        self.assertEqual({"verdict": "PASS", "learned": None}, res)
         self.assertEqual("docker", runner.call_args.args[1][0])
         commit_all.assert_called_once_with(self.root, "feat: fix round 1 by agy/gemini-4-carbon-medium (container)")
         stop.assert_called_once_with("mr-agy-feat-1")
@@ -1683,7 +1683,7 @@ class ContainerTests(unittest.TestCase):
         with mock.patch.object(pipeline, "git", side_effect=["abc", "1"]),                 mock.patch.object(container, "docker_status") as dstatus,                 mock.patch.object(pipeline, "implementer_argv", return_value=["claude", "-p", "fix"]),                 mock.patch.object(pipeline, "run_implementer", return_value=ok_run) as crunner,                 mock.patch.object(pipeline, "run_review", return_value={"verdict": "PASS"}):
             cres = pipeline.fix_round(self.CONTAINER_CFG, self.root, plan,
                                       {"cli": "claude", "model": "claude-sonnet-5-5"}, 1, "master")
-        self.assertEqual({"verdict": "PASS"}, cres)
+        self.assertEqual({"verdict": "PASS", "learned": None}, cres)
         dstatus.assert_not_called()
         self.assertEqual(["claude", "-p", "fix"], crunner.call_args.args[1])
 
@@ -2120,8 +2120,13 @@ class LearnedLineTests(unittest.TestCase):
         text = "Done.\nLearned: old\n\n**Learned:** run `dotnet test --no-build` after the build step.\n"
         self.assertEqual("run `dotnet test --no-build` after the build step", pipeline.learned_line(text))
 
+    def test_inline_code_at_the_ends_is_kept(self):
+        self.assertEqual("`npm ci` before `npm test`", pipeline.learned_line("Learned: `npm ci` before `npm test`."))
+        self.assertEqual("run `dotnet test --no-build`", pipeline.learned_line("**Learned:** run `dotnet test --no-build`"))
+
     def test_none_or_missing_gives_nothing(self):
-        for text in ("Learned: none", "Learned: None.", "all done", "", None):
+        for text in ("Learned: none", "Learned: None.", "Learned: none (nothing new)", "Learned: N/A",
+                     "Learned: nothing", "all done", "", None):
             self.assertIsNone(pipeline.learned_line(text))
 
     def test_every_prompt_asks_for_the_line(self):
