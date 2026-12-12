@@ -37,6 +37,8 @@ Scripts: `R="${CLAUDE_PLUGIN_ROOT}/scripts"`. Config: `~/.claude/plugins/data/mo
       is a fix round (BUILD_FAIL, no review tokens spent): fix it, then review again with the next round.
       The test gate runs after the build gate (the plan's `- Test:` line, else the repo's remembered test command);
       a failure is a TEST_FAIL fix round the same way.
+      If the build or test command also fails on the base commit, the verdict is BASELINE_FAIL: not scored, no fix round;
+      tell the user to fix the base, then re-run the review.
    b. In the background: `python "$R/review.py" "<plan>" --base <Base ref> --round <fix rounds done, 0 first>`.
       Free scope pre-check, then a first-pass reviewer from the other model family than the implementer (Gemini via read-only
       `agy --mode plan` for Claude-written code, Claude Opus otherwise; Claude if Gemini quota is low), then a Claude verifier

@@ -17,16 +17,21 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from route import claude_env, load_config, plan_info, pool_ok, quota_remaining, record_score, repo_name, section  # noqa: E402
 import repo_commands  # noqa: E402
+import route  # noqa: E402
 import tips  # noqa: E402
 
 TIMEOUT_SECONDS = 900
 BUILD_TIMEOUT_SECONDS = 1200
 BUILD_OUTPUT_CHARS = 3000
+BASELINE_FOLDER = "baseline"
+BASELINE_CACHE = "baseline.json"
 MAX_DIFF_CHARS = 200_000
 MAX_FIX_ROUNDS = 2
 READ_ONLY_TOOLS = "Read,Grep,Glob"
@@ -190,6 +195,67 @@ def run_build(command, repo, timeout=BUILD_TIMEOUT_SECONDS):
     return result.returncode == 0, (result.stdout + result.stderr)[-BUILD_OUTPUT_CHARS:]
 
 
+def git_quiet(args, cwd):
+    """Stripped stdout of a git command, or None when it fails (unlike git(), never exits)."""
+    result = subprocess.run(["git", *args], capture_output=True, text=True, encoding="utf-8", cwd=cwd)
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def read_baseline_cache():
+    try:
+        return json.loads((route.DATA / BASELINE_CACHE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def baseline_passes(command, repo, base, timeout):
+    """(passed, output): does `command` pass on the merge-base of base and HEAD? passed is None when that could not
+    be told (no merge-base, worktree error, timeout). Only True/False answers are cached, per repo, commit and command."""
+    top = git_quiet(["rev-parse", "--show-toplevel"], repo)
+    sha = git_quiet(["merge-base", base, "HEAD"], repo)
+    if not top or not sha:
+        print(f"warning: no merge-base of {base} and HEAD; baseline check skipped", file=sys.stderr)
+        return None, ""
+    key = f"{top}|{sha}|{command}"
+    cache = read_baseline_cache()
+    if key in cache:
+        entry = cache[key]
+        return entry["passed"], f"(cached result from {entry['at']}; the base output was not kept)"
+    parent = route.DATA / BASELINE_FOLDER
+    parent.mkdir(parents=True, exist_ok=True)
+    folder = Path(tempfile.mkdtemp(dir=parent))
+    try:
+        if git_quiet(["worktree", "add", "--detach", str(folder), sha], repo) is None:
+            print("warning: could not create the baseline worktree; baseline check skipped", file=sys.stderr)
+            return None, ""
+        passed, output = run_build(command, folder, timeout)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+        git_quiet(["worktree", "prune"], repo)
+    if output.endswith(f"timed out after {timeout}s") and not passed:
+        print("warning: the command timed out on the base commit; baseline unknown", file=sys.stderr)
+        return None, output
+    cache[key] = {"passed": passed, "at": datetime.now().isoformat(timespec="seconds")}
+    route.DATA.mkdir(parents=True, exist_ok=True)
+    (route.DATA / BASELINE_CACHE).write_text(json.dumps(cache, indent=2), encoding="utf-8")
+    return passed, output
+
+
+def baseline_failure(plan, info, repo, base, round_number, kind, command, output, base_output):
+    """BASELINE_FAIL result: the command fails on the base commit too, so the change is not to blame. Not scored."""
+    files, lines = diff_size(base, repo)
+    short = git_quiet(["merge-base", base, "HEAD"], repo) or base
+    plan.with_name(plan.stem + ".review.md").write_text(
+        f"# Review of {plan.name} (round {round_number})\n\n"
+        f"## Already failing on the base commit {short[:8]}\n\n`{command}` fails on the base commit too.\n\n"
+        f"Base output:\n```\n{base_output}\n```\n\nOutput with the change:\n```\n{output}\n```\n",
+        encoding="utf-8", newline="")
+    print(output)
+    print(f"BASELINE_FAIL: the base commit already fails {kind}: fix the base, then re-run the review")
+    return {"verdict": "BASELINE_FAIL", "bugs": 0, "files": files, "lines": lines, "reviewer": kind,
+            "first_confirmed": f"{kind} already fails on base: {command}"}
+
+
 def original_plan_info(plan, repo):
     """plan_info of the main-repo original when the plan is a pipeline worktree copy, so an implementer editing its
     own (git-ignored) plan copy, or text the pipeline appended to it, cannot change what the build and test gates
@@ -212,6 +278,9 @@ def build_gate(plan, info, repo, base, round_number, cfg, name):
     if passed:
         repo_commands.remember(name, "build", info["build"])
         return None
+    base_passed, base_output = baseline_passes(info["build"], repo, base, BUILD_TIMEOUT_SECONDS)
+    if base_passed is False:
+        return baseline_failure(plan, info, repo, base, round_number, "build", info["build"], output, base_output)
     files, lines = diff_size(base, repo)
     plan.with_name(plan.stem + ".review.md").write_text(
         f"# Review of {plan.name} (round {round_number})\n\nBuild failed: `{info['build']}`\n\n"
@@ -238,6 +307,9 @@ def test_gate(plan, info, repo, base, round_number, cfg, name):
     if passed:
         repo_commands.remember(name, "test", command)
         return None
+    base_passed, base_output = baseline_passes(command, repo, base, cfg["gates"]["testTimeoutSeconds"])
+    if base_passed is False:
+        return baseline_failure(plan, info, repo, base, round_number, "test", command, output, base_output)
     files, lines = diff_size(base, repo)
     plan.with_name(plan.stem + ".review.md").write_text(
         f"# Review of {plan.name} (round {round_number})\n\nTests failed: `{command}`\n\n"
