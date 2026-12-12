@@ -2135,6 +2135,9 @@ class LearnedLineTests(unittest.TestCase):
         self.assertEqual("Nothing in CI runs lint; run npm run lint",
                          pipeline.learned_line("Learned: Nothing in CI runs lint; run npm run lint"))
         self.assertEqual("None of the tests run without --ci", pipeline.learned_line("Learned: None of the tests run without --ci"))
+        for lesson in ("`None` and \"\" are both falsy here, use is None", "Nothing's cached between worktrees",
+                       "None/null both reach this path", "N/A: config isn't read in CI"):
+            self.assertEqual(lesson, pipeline.learned_line("Learned: " + lesson))
 
     def test_underscores_at_the_ends_are_kept(self):
         self.assertEqual("__dirname is undefined in ESM", pipeline.learned_line("Learned: __dirname is undefined in ESM"))

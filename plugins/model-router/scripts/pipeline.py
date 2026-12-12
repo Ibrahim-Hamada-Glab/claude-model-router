@@ -149,9 +149,10 @@ LEARNED_ASK = (" End your final message with one line starting 'Learned:' and on
                " repo should know (a command, a trap, a pattern), or 'Learned: none'.")
 # Same-line spaces only ([ \t]), so a bare 'Learned:' never takes the next line as its lesson
 LEARNED_RE = re.compile(r"^[ \t>#*-]*learned[ \t*]*:[ \t*]*(.*?)[ \t]*$", re.I | re.M)
-# No lesson: none / N/A / nothing followed by punctuation, a bracket, "new" or the end ("None - trivial",
-# "nothing new", "N/A, small task"). "Nothing in CI runs lint" is a lesson: a plain word follows.
-NO_LESSON_RE = re.compile(r"^(none|n/?a|nothing)(\s*[^\w\s]|\s+new\b|$)", re.I)
+# No lesson: none / N/A / nothing followed by a comma, semicolon, period, opening bracket, dash, "new" or the end
+# ("None - trivial", "nothing new", "N/A, small task"). Any other follower keeps it as a lesson:
+# "Nothing in CI runs lint", "`None` and '' are falsy", "Nothing's cached", "None/null", "N/A: config not read".
+NO_LESSON_RE = re.compile(r"^(none|n/?a|nothing)(\s*[,;.(\-\u2013\u2014]|\s+new\b|$)", re.I)
 NO_LESSON_WRAP = "`'\"_* "
 
 
