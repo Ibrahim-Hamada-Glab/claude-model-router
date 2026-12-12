@@ -147,9 +147,11 @@ def add_memory_decisions(repo, plan, tags):
 # Every implementer prompt ends with this, so what the model worked out mid-run reaches the run's learning record
 LEARNED_ASK = (" End your final message with one line starting 'Learned:' and one concrete thing a later task in this"
                " repo should know (a command, a trap, a pattern), or 'Learned: none'.")
-LEARNED_RE = re.compile(r"^\W*learned\W*:[\s*_]*(.+?)\s*$", re.I | re.M)
-# "none", "None (nothing new)", "N/A", "nothing": no lesson
-NO_LESSON_RE = re.compile(r"^(none|n/?a|nothing)\b", re.I)
+# Same-line spaces only ([ \t]), so a bare 'Learned:' never takes the next line as its lesson
+LEARNED_RE = re.compile(r"^[ \t>#*-]*learned[ \t*]*:[ \t*]*(.*?)[ \t]*$", re.I | re.M)
+# The whole note is "none", "N/A" or "nothing" (optionally with a bracketed remark): no lesson.
+# "Nothing in CI runs lint" is a lesson.
+NO_LESSON_RE = re.compile(r"^(none|n/?a|nothing)(\s*\(.*\))?$", re.I)
 
 
 def pipeline_prompt(cfg, key, **values):
@@ -159,10 +161,10 @@ def pipeline_prompt(cfg, key, **values):
 def learned_line(response):
     """The last 'Learned:' line of an implementer's final message, or None (missing or 'none')."""
     found = LEARNED_RE.findall(response or "")
-    # Markdown bold/italic markers and one final period go; backticks stay, so inline code survives
-    note = found[-1].strip(" *_") if found else ""
+    # Only bold markers and one final period go; backticks and underscores stay (inline code, __init__)
+    note = found[-1].strip(" *") if found else ""
     note = note[:-1] if note.endswith(".") and not note.endswith("..") else note
-    return None if not note or NO_LESSON_RE.match(note) else note
+    return None if not note or NO_LESSON_RE.match(note.strip("`'\" ")) else note
 
 
 def record_learning(repo, info, outcome, worked, failed, approach, learned=None):

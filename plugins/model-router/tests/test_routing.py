@@ -2126,8 +2126,77 @@ class LearnedLineTests(unittest.TestCase):
 
     def test_none_or_missing_gives_nothing(self):
         for text in ("Learned: none", "Learned: None.", "Learned: none (nothing new)", "Learned: N/A",
-                     "Learned: nothing", "all done", "", None):
+                     "Learned: nothing", "Learned: `none`", "**Learned:** 'none'", "Learned:", "all done", "", None):
             self.assertIsNone(pipeline.learned_line(text))
+
+    def test_lessons_that_start_like_none_are_kept(self):
+        self.assertEqual("Nothing in CI runs lint; run npm run lint",
+                         pipeline.learned_line("Learned: Nothing in CI runs lint; run npm run lint"))
+        self.assertEqual("None of the tests run without --ci", pipeline.learned_line("Learned: None of the tests run without --ci"))
+
+    def test_underscores_at_the_ends_are_kept(self):
+        self.assertEqual("__dirname is undefined in ESM", pipeline.learned_line("Learned: __dirname is undefined in ESM"))
+        self.assertEqual("tests import from package __init__", pipeline.learned_line("**Learned:** tests import from package __init__"))
+
+    def test_bare_line_does_not_take_the_next_line(self):
+        self.assertIsNone(pipeline.learned_line("Learned:\nsome unrelated text"))
+
+    def run_pipeline(self, first_run, review, fix_result=None):
+        """Run pipeline.run with the implementer and reviews faked; returns the learned argument it recorded."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = root / "main" / ".plans" / "t.md"
+            plan.parent.mkdir(parents=True)
+            plan.write_text("# t\n\n## Effort\n- Size: M\n\n## Routing\n- Routed size: M\n- CLI: claude\n"
+                            "- Model: claude-sonnet-5-5\n", encoding="utf-8")
+            (root / "main-t").mkdir()
+
+            def fake_git(args, cwd):
+                if args[:2] == ["rev-parse", "--show-toplevel"]:
+                    return str(root / "main")
+                return "1" if args[:2] == ["rev-list", "--count"] else ""
+
+            args = mock.Mock(plan=str(plan), base="master", dry_run=False, target=None)
+            routed = {"size": "M", "target": {"cli": "claude", "model": "claude-sonnet-5-5"}, "reasons": ["ok"]}
+            with mock.patch.object(pipeline, "git", side_effect=fake_git), \
+                    mock.patch.object(pipeline, "doctor", return_value=([], [])), \
+                    mock.patch.object(pipeline, "route_plan", return_value=routed), \
+                    mock.patch.object(pipeline, "ensure_plans_excluded"), \
+                    mock.patch.object(pipeline, "add_recalled_learnings"), \
+                    mock.patch.object(pipeline, "add_memory_decisions"), \
+                    mock.patch.object(pipeline.tips, "append_to_plan"), \
+                    mock.patch.object(pipeline, "implementer_argv", return_value=["claude"]), \
+                    mock.patch.object(pipeline, "run_implementer", return_value=first_run), \
+                    mock.patch.object(pipeline, "run_review", return_value=review), \
+                    mock.patch.object(pipeline, "fix_round", return_value=fix_result), \
+                    mock.patch.object(pipeline, "record_score", return_value=""), \
+                    mock.patch.object(pipeline, "record_learning") as learning, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    pipeline.run(args, cfg=ContainerTests.CONTAINER_CFG)
+                except SystemExit:
+                    pass
+        return learning.call_args.args[6] if len(learning.call_args.args) > 6 else None
+
+    RUN = {"timeout": False, "returncode": 0, "stderr": "", "data": {}, "seconds": 5, "tokens": 100,
+           "response": "done\nLearned: first lesson"}
+    REVIEW = {"verdict": "PASS", "bugs": 0, "serious_bugs": 0, "files": 1, "lines": 5, "reviewer": "r",
+              "first_confirmed": None}
+
+    def test_first_run_lesson_is_recorded(self):
+        self.assertEqual("first lesson", self.run_pipeline(self.RUN, self.REVIEW))
+
+    def test_fix_round_lesson_replaces_the_first(self):
+        failed = {**self.REVIEW, "verdict": "FAIL"}
+        self.assertEqual("later lesson", self.run_pipeline(self.RUN, failed, {**self.REVIEW, "learned": "later lesson"}))
+
+    def test_fix_round_without_lesson_keeps_the_first(self):
+        failed = {**self.REVIEW, "verdict": "FAIL"}
+        self.assertEqual("first lesson", self.run_pipeline(self.RUN, failed, {**self.REVIEW, "learned": None}))
+
+    def test_failed_run_keeps_its_lesson(self):
+        crashed = {**self.RUN, "returncode": 1, "response": "gave up\nLearned: the build needs node 20"}
+        self.assertEqual("the build needs node 20", self.run_pipeline(crashed, self.REVIEW))
 
     def test_every_prompt_asks_for_the_line(self):
         cfg = route.load_config()
