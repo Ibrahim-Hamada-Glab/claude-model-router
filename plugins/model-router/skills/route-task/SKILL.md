@@ -1,6 +1,6 @@
 ---
 name: route-task
-description: Use when the user says "route TASK", "run TASK", "pipeline TASK", "quick TASK TEXT", "which model should implement this", "router stats" or "router dashboard", "pr TASK" (push and open a draft GitHub PR), or right after a handoff plan is approved. Picks the Antigravity (agy) or Claude Code model for .plans/TASK.md from its Effort size/work/tags, quota left and past review scores; can run the whole implement + independent cross-model review + scoring pipeline in a worktree.
+description: Use when the user says "route TASK", "run TASK", "pipeline TASK", "quick TASK TEXT", "which model should implement this", "router stats" or "router dashboard", "pr TASK" (push and open a draft GitHub PR), "land TASK" (merge a reviewed branch onto its target), or right after a handoff plan is approved. Picks the Antigravity (agy) or Claude Code model for .plans/TASK.md from its Effort size/work/tags, quota left and past review scores; can run the whole implement + independent cross-model review + scoring pipeline in a worktree.
 ---
 
 # Route an approved plan to an implementer model
@@ -17,7 +17,7 @@ Scripts: `R="${CLAUDE_PLUGIN_ROOT}/scripts"`. Config: `~/.claude/plugins/data/mo
      agy problems only warn), then routes, creates worktree `../<repo>-<task>` on branch `ai/<task>`, runs the model headless there
      (agy `--mode auto` / claude `--permission-mode auto`), appends confirmed past learnings (the bundled `scripts/learn.py recall`) and matching Claude memory decisions (project/feedback memories sharing a word with the repo name or tags, not already cited in the plan, max 1500 chars) to the worktree plan, records time + tokens, then runs the independent review, scores it and adds a learning record. If the review fails, the pipeline runs up to 2 fix rounds itself (round 1 by the same model, round 2 escalated one size up unless the target was forced or is already XL), re-reviewing after each, before reporting.
      Several plans can run in parallel (one worktree each). When done, relay the verdict in <=10 lines and say where the branch is.
-     Merging stays with the user (follow your worktree rules, if any).
+     Merging stays with the user: merge only when they say "land <task>" (or follow your worktree rules, if any).
      After relaying a PASS (never a FAIL), end with one question: open a draft PR for branch `<branch>`? On yes run `python "$R/pr.py" "<plan>" --base <Base ref>` and relay the PR URL. Never ask for an ADO work item or hours in this flow (GitHub only).
    - **PR ("pr <task>")**: ask the same one question, then run `python "$R/pr.py" "<plan>" --base <Base ref>` (pushes the branch, opens a draft GitHub PR, needs `gh auth login`) and relay the URL.
    - **Land ("land <task>")**: run `python "$R/route.py" land "<task>" [--target <branch>] [--patch]` (commits leftover tests, merges the target in, runs tests, bumps the plugin version, fast-forwards the target, removes the worktree and branch, updates the installed plugin; never pushes) and relay its output. A plan should not bump `plugin.json`; `land` does it.

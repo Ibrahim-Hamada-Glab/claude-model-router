@@ -55,14 +55,29 @@ def commit_tests(worktree, paths, task):
 
 
 def save_test_patch(main_repo, worktree, paths, task):
-    """Save the leftover test changes as a patch and discard them (repos.json commitTests: false)."""
+    """Save the leftover test changes as a patch and discard them (repos.json commitTests: false).
+    The patch is read as bytes with --binary so binary files and CRLF line endings survive `git apply`."""
     git(["add", "--", *paths], worktree)
-    patch = git(["diff", "--cached", "--", *paths], worktree)
+    patch = subprocess.run(["git", "diff", "--cached", "--binary", "--", *paths], cwd=worktree,
+                           capture_output=True, check=True).stdout
     target = main_repo / ".plans" / "test-patches" / f"{task}.patch"
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(patch, encoding="utf-8", newline="")
-    git(["reset", "-q", "--hard", "HEAD"], worktree)
+    target.write_bytes(patch)
+    discard(worktree, paths)
     return target
+
+
+def discard(worktree, paths):
+    """Undo the staged test changes only: tracked files go back to HEAD, new files are removed."""
+    tracked = [p for p in paths if subprocess.run(["git", "cat-file", "-e", f"HEAD:{p}"], cwd=worktree,
+                                                  capture_output=True).returncode == 0]
+    new = [p for p in paths if p not in tracked]
+    if tracked:
+        git(["restore", "--source=HEAD", "--staged", "--worktree", "--", *tracked], worktree)
+    if new:
+        git(["rm", "-q", "--cached", "--", *new], worktree)
+        for path in new:
+            (worktree / path).unlink(missing_ok=True)
 
 
 def merge_target(worktree, target):
@@ -85,10 +100,10 @@ def merge_target(worktree, target):
     sys.exit(CONFLICT_EXIT)
 
 
-def bump_version(worktree, target, patch, task, bumped=None):
+def bump_version(worktree, target, patch, task):
     """Raise the version of each changed plugin (target's version + 1 minor, or + 1 patch) and commit once.
-    Returns the new version (the last one when several plugins changed), or None. Plugin names go into `bumped`."""
-    new_version, names = None, []
+    Returns {plugin name: new version} (empty when nothing was bumped)."""
+    versions = {}
     for manifest in sorted((worktree / "plugins").glob(f"*/{PLUGIN_JSON}")):
         name = manifest.parent.parent.name
         if not git(["diff", "--name-only", target, "HEAD", "--", f"plugins/{name}"], worktree).strip():
@@ -102,14 +117,15 @@ def bump_version(worktree, target, patch, task, bumped=None):
         new_version = f"{major}.{minor}.{fix + 1}" if patch else f"{major}.{minor + 1}.0"
         data = manifest.read_bytes()
         manifest.write_bytes(VERSION_RE.sub(lambda m: m.group(1) + new_version.encode() + m.group(5), data, count=1))
-        names.append(name)
-    if not names:
-        return None
-    git(["add", "--", *(f"plugins/{n}/{PLUGIN_JSON}" for n in names)], worktree)
-    git(["commit", "-m", f"{', '.join(names)} {new_version}: land {task}"], worktree)
-    if bumped is not None:
-        bumped.extend(names)
-    return new_version
+        versions[name] = new_version
+    if versions:
+        git(["add", "--", *(f"plugins/{n}/{PLUGIN_JSON}" for n in versions)], worktree)
+        git(["commit", "-m", f"{describe(versions)}: land {task}"], worktree)
+    return versions
+
+
+def describe(versions):
+    return ", ".join(f"{name} {version}" for name, version in versions.items())
 
 
 def checked_out(main_repo, branch):
@@ -124,10 +140,14 @@ def checked_out(main_repo, branch):
 
 
 def fast_forward(main_repo, worktree, branch, target):
+    """Move target to the branch: in the main repo when it is checked out there (clean), by `push .` when it is
+    checked out nowhere. A target checked out in any other folder is left alone: that may be another agent's."""
     where = checked_out(main_repo, target)
     if where is None:
         git(["push", ".", f"HEAD:{target}"], worktree)
         return
+    if where.resolve() != main_repo.resolve():
+        sys.exit(f"target is checked out in {where}; branch {branch} is ready")
     if git(["status", "--porcelain"], where).strip():
         sys.exit(f"target is checked out with changes in {where}; branch {branch} is ready")
     git(["merge", "--ff-only", branch], where)
@@ -149,13 +169,17 @@ def install(main_repo, plugins):
         stage(f"{' '.join(argv[1:])}: {lines[-1] if lines else result.returncode}")
 
 
-def cleanup(main_repo, worktree, branch):
+def cleanup(main_repo, worktree, branch, target):
     removed = subprocess.run(["git", "worktree", "remove", str(worktree)], cwd=main_repo, capture_output=True,
                              text=True, encoding="utf-8")
     if removed.returncode != 0:
         stage(f"worktree kept at {worktree}: {removed.stderr.strip()}")
         return
-    deleted = subprocess.run(["git", "branch", "-d", branch], cwd=main_repo, capture_output=True, text=True,
+    # `branch -d` checks against the main repo's HEAD, which may not be the target: check against the target
+    if subprocess.run(["git", "merge-base", "--is-ancestor", branch, target], cwd=main_repo).returncode != 0:
+        stage(f"branch {branch} kept: not merged into {target}")
+        return
+    deleted = subprocess.run(["git", "branch", "-D", branch], cwd=main_repo, capture_output=True, text=True,
                              encoding="utf-8")
     if deleted.returncode != 0:
         stage(f"branch {branch} kept: {deleted.stderr.strip()}")
@@ -189,7 +213,7 @@ def run(args, cfg):
 
     ahead = int(git(["rev-list", "--count", f"{target}..{branch}"], worktree).strip())
     sha = git(["rev-parse", "--short", target], worktree).strip()
-    version, bumped = None, []
+    versions = {}
     if ahead == 0:
         if git(["rev-parse", branch], worktree).strip() == git(["rev-parse", target], worktree).strip():
             sys.exit("nothing to land")
@@ -205,17 +229,18 @@ def run(args, cfg):
                 sys.exit(f"tests failed after merging {target}; {target} is untouched\n{output}")
         else:
             stage("no test command found; tests skipped")
-        version = bump_version(worktree, target, args.patch, args.task, bumped)
-        stage(f"version {version}" if version else "no plugin version to bump")
+        versions = bump_version(worktree, target, args.patch, args.task)
+        stage(f"version {describe(versions)}" if versions else "no plugin version to bump")
         fast_forward(main_repo, worktree, branch, target)
         sha = git(["rev-parse", "--short", target], worktree).strip()
         stage(f"{target} now at {sha}")
 
     if not args.keep_worktree:
-        cleanup(main_repo, worktree, branch)
-    if version and not args.no_install:
-        install(main_repo, bumped)
-    notify(f"model-router: {args.task} LANDED", f"{target} at {sha}" + (f", version {version}" if version else ""), cfg)
+        cleanup(main_repo, worktree, branch, target)
+    if versions and not args.no_install:
+        install(main_repo, list(versions))
+    notify(f"model-router: {args.task} LANDED", f"{target} at {sha}" + (f", {describe(versions)}" if versions else ""),
+           cfg)
     stage(f"{args.task} landed on {target} at {sha}")
 
 
