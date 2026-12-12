@@ -35,6 +35,7 @@ improves over time. A dashboard app shows where your quota goes and which model 
 | Piece | What it does |
 |---|---|
 | `route.py` | Picks the implementer, writes a `## Routing` section into the plan, records scores, prints stats, writes a quick HTML report, runs `doctor` pre-flight checks |
+| `learner.py` | Pure-stdlib contextual LinUCB learner (size, work, tags, repo, file count, time decay) for uncertainty-driven routing |
 | `review.py` | Build gate, test gate, free scope check, independent first-pass review, verifier pass, automatic scoring |
 | `tips.py` | Distills confirmed review findings into per-model, per-repo tips (`tips.jsonl`) added to later plans |
 | `pipeline.py` | Hands-off run: route, worktree, headless implementer, review, score, learning record |
@@ -126,12 +127,15 @@ Only the task's worktree (`/work`) and the dedicated `model-router-agy-auth` vol
 1. **Size**: the plan's Effort size (S, M, L, XL). `Risk: high` bumps it one size.
 2. **Quota**: a size's models are its `routes` plus `candidates` whose `agy usage` pool has at least 25% left
    (Claude Code has no pool). With none left, the last route is the fallback.
-3. **Exploration**: every 5th task of a size goes to one of those models with fewer than 3 scores, so no model
-   stays unknown.
-4. **Best score**: otherwise the model with the highest decayed average score (60-day half-life) wins, on the most
-   specific match with at least 3 samples (size + work + tag, then size + work, then size). With no scores yet, the
-   first in config order wins. If the winner scores below 0.6, an unscored model of that size is tried first;
-   with none left, the task moves up one size.
+3. **Contextual LinUCB learner** (default, `learner.enabled: true`): fits a time-decayed (60-day half-life),
+   ridge-regularized linear model per implementer over historical non-forced scores using **size, work type, tag
+   overlap, repo match, and file count**. Picks the model with the highest upper confidence bound (`mean + alpha * std`,
+   config order breaks ties), exploring uncertain or unscored models naturally and retiring poor performers once
+   uncertainty shrinks. If all available models at a size have at least `minSamples` (3) scores and the best predicted
+   mean is below `escalateBelow` (0.6), the task moves up one size (unscored models at that size are tried first).
+4. **Legacy fixed rules** (`learner.enabled: false`): every 5th task of a size explores an available model with fewer
+   than 3 scores; otherwise the highest decayed average score (most specific match with >=3 samples: size + work + tag,
+   then size + work, then size) wins, trying an unscored model or escalating one size up when below 0.6.
 5. **Forced**: `--target <cli>:<model>` on `route.py route` or `pipeline.py` skips the rules above. The run is scored
    with route kind `forced`: it shows in stats but never picks or skips a model, and the pipeline does not fall back.
 
@@ -180,7 +184,8 @@ Default routes:
 | `container` | Isolated Docker runtime for `agy` (`enabled`, `image`, `authVolume`, `agyInstall`, `cpus`, `memory`) |
 | `reviewers` | First-pass reviewer models (`claude`, `agy`) |
 | `quota.minRemainingPct` | Quota threshold for agy pools (default 25) |
-| `scoring` | `minSamples`, `escalateBelow`, penalties, `halfLifeDays`, `exploreEvery` |
+| `learner` | Contextual LinUCB learner (`enabled`, `alpha`, `ridge`, `prior`); set `"enabled": false` for legacy fixed rules |
+| `scoring` | `minSamples`, `escalateBelow`, penalties, `halfLifeDays`, `exploreEvery` (legacy mode) |
 | `sizeFileLimits` | Files per size, used by planner calibration |
 | `pipeline` | Branch prefix, timeout, implementer and fix-round prompts |
 
@@ -222,7 +227,7 @@ Open http://localhost:8086. See [learnings-dashboard/README.md](learnings-dashbo
 plugins/model-router/
   .claude-plugin/plugin.json
   routing.json                       default config
-  scripts/route.py | review.py | pipeline.py | pr.py | quick.py | learn.py
+  scripts/route.py | learner.py | review.py | pipeline.py | pr.py | quick.py | learn.py
   skills/handoff-plan/SKILL.md       writes .plans/<task>.md
   skills/route-task/SKILL.md         routes, runs and reviews it
 learnings-dashboard/                 .NET API + Angular app (Docker) for per-repo learnings

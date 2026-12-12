@@ -22,6 +22,7 @@ import contextlib
 import inspect
 import container  # noqa: E402
 import land  # noqa: E402
+import learner  # noqa: E402
 
 
 CFG = {
@@ -29,6 +30,7 @@ CFG = {
     "headless": {"agy": ["agy"], "claude": ["claude"]},
     "clis": {"agy": "agy", "claude": "claude"},
     "quota": {"minRemainingPct": 25},
+    "learner": {"enabled": False},
     "scoring": {"minSamples": 3, "escalateBelow": 0.6, "halfLifeDays": 60, "exploreEvery": 5},
     "routes": {size: [{"cli": "agy", "model": "gemini", "pool": "Gemini"}, {"cli": "claude", "model": "sonnet"}]
                for size in ["S", "M", "L", "XL"]},
@@ -92,6 +94,212 @@ class TargetSelectionTests(unittest.TestCase):
             size, target = route.select_target(CFG, INFO, 1, reasons, kinds)
         self.assertEqual(("M", "sonnet"), (size, target["model"]))
         self.assertIn("exploring", kinds)
+
+
+LEARNER_CFG = {
+    **CFG,
+    "learner": {"enabled": True, "alpha": 0.35, "ridge": 1.0, "prior": 0.75},
+}
+
+
+class LearnerTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(learner, "date", FixedDate)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_vectors_and_missing_optional_fields(self):
+        vec = learner.context_vector("M", "feature", 5, 1.0, 0.5)
+        self.assertEqual(learner.DIM, len(vec))
+        self.assertEqual([1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.25, 1.0, 0.5], vec)
+
+        # Clamping files_norm to [0, 1] and handling None/empty fields cleanly
+        empty_rec = {"date": TODAY, "score": 0.8}
+        r_vec = learner.record_vector(empty_rec, None, [])
+        self.assertEqual([1.0] + [0.0] * 11, r_vec)
+
+        q_vec = learner.query_vector("S", {"work": "", "tags": [], "files": None}, None)
+        self.assertEqual([1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], q_vec)
+
+        big_files = learner.context_vector("XL", "bugfix", 100, 1.0, 1.0)
+        self.assertEqual(1.0, big_files[9])
+        neg_files = learner.context_vector("S", "boilerplate", -3, 0.0, 0.0)
+        self.assertEqual(0.0, neg_files[9])
+
+    def test_solve_linear_does_not_mutate_inputs(self):
+        mat = [[4.0, 1.0], [1.0, 3.0]]
+        rhs = [1.0, 2.0]
+        mat_copy = [list(row) for row in mat]
+        rhs_copy = list(rhs)
+        sol = learner.solve_linear(mat, rhs)
+        self.assertEqual(mat_copy, mat)
+        self.assertEqual(rhs_copy, rhs)
+        self.assertAlmostEqual(1.0 / 11.0, sol[0])
+        self.assertAlmostEqual(7.0 / 11.0, sol[1])
+
+    def test_zero_samples_returns_prior_and_adding_samples_shrinks_std(self):
+        info = {"work": "feature", "tags": ["python", "routing"], "files": 5.0}
+        p0 = learner.predict([], "gemini", "M", info, "my-repo", LEARNER_CFG)
+        self.assertAlmostEqual(0.75, p0["mean"])
+        self.assertGreater(p0["std"], 1.5)
+        self.assertEqual(0, p0["n"])
+        self.assertEqual(0, p0["n_size"])
+
+        rec = {"date": TODAY, "model": "gemini", "size": "M", "work": "feature",
+               "tags": ["python", "routing"], "files_changed": 5, "repo": "my-repo", "score": 0.9}
+        p1 = learner.predict([rec], "gemini", "M", info, "my-repo", LEARNER_CFG)
+        p4 = learner.predict([rec] * 4, "gemini", "M", info, "my-repo", LEARNER_CFG)
+        self.assertLess(p1["std"], p0["std"])
+        self.assertLess(p4["std"], p1["std"])
+        self.assertGreater(p4["mean"], 0.75)
+        self.assertEqual(4, p4["n_size"])
+
+    def test_zero_scores_picks_first_in_config_order_as_exploring(self):
+        reasons, kinds = [], []
+        info = {"work": "feature", "tags": ["dotnet"], "files": 4.0}
+        with mock.patch.object(route, "quota_remaining", return_value={"Gemini": 80}), \
+                mock.patch.object(route, "load_scores", return_value=[]):
+            size, target = route.select_target(LEARNER_CFG, info, 1, reasons, kinds, repo="app")
+        self.assertEqual(("M", "gemini"), (size, target["model"]))
+        self.assertIn("exploring", kinds)
+        self.assertTrue(any("exploring gemini" in r for r in reasons))
+        self.assertTrue(any("Gemini 80% left" in r for r in reasons))
+
+    def test_time_decay_weighs_recent_records_more_than_old_ones(self):
+        self.assertAlmostEqual(1.0, learner.decay_weight(TODAY, 60, today=FixedDate.today()))
+        self.assertAlmostEqual(0.5, learner.decay_weight("2026-10-11", 60, today=FixedDate.today()))
+        info = {"work": "feature", "tags": ["python"], "files": 3.0}
+        old_bad = [{"date": "2026-04-01", "model": "gemini", "size": "M", "work": "feature",
+                    "tags": ["python"], "files_changed": 3, "repo": "r", "score": 0.1}] * 3
+        recent_good = [{"date": TODAY, "model": "gemini", "size": "M", "work": "feature",
+                        "tags": ["python"], "files_changed": 3, "repo": "r", "score": 1.0}] * 3
+        pred = learner.predict(old_bad + recent_good, "gemini", "M", info, "r", LEARNER_CFG)
+        self.assertGreater(pred["mean"], 0.85)
+
+    def test_context_features_steer_picks_between_matching_and_mismatched_models(self):
+        targets = [{"cli": "agy", "model": "gemini"}, {"cli": "claude", "model": "sonnet"}]
+        records = (
+            # gemini excels on (M, feature, repoA, angular) but struggles on (M, bugfix, repoB, dotnet)
+            [{"date": TODAY, "model": "gemini", "size": "M", "work": "feature",
+              "tags": ["angular"], "files_changed": 4, "repo": "repoA", "score": 1.0}] * 5
+            + [{"date": TODAY, "model": "gemini", "size": "M", "work": "bugfix",
+                "tags": ["dotnet"], "files_changed": 4, "repo": "repoB", "score": 0.2}] * 5
+            # sonnet excels on (M, bugfix, repoB, dotnet) but struggles on (M, feature, repoA, angular)
+            + [{"date": TODAY, "model": "sonnet", "size": "M", "work": "bugfix",
+                "tags": ["dotnet"], "files_changed": 4, "repo": "repoB", "score": 1.0}] * 5
+            + [{"date": TODAY, "model": "sonnet", "size": "M", "work": "feature",
+                "tags": ["angular"], "files_changed": 4, "repo": "repoA", "score": 0.2}] * 5
+        )
+        w_a, _, exp_a, _, _ = learner.pick_learned(
+            targets, records, "M", {"work": "feature", "tags": ["angular"], "files": 4.0}, "repoA", LEARNER_CFG)
+        w_b, _, exp_b, _, _ = learner.pick_learned(
+            targets, records, "M", {"work": "bugfix", "tags": ["dotnet"], "files": 4.0}, "repoB", LEARNER_CFG)
+        self.assertEqual("gemini", w_a["model"])
+        self.assertFalse(exp_a)
+        self.assertEqual("sonnet", w_b["model"])
+        self.assertFalse(exp_b)
+
+    def test_uncertainty_explores_unscored_candidate_and_stops_exploring_poor_model(self):
+        info = {"work": "feature", "tags": ["dotnet"], "files": 4.0}
+        # gemini & sonnet have solid known scores (~0.82), neon is brand new (0 samples -> high UCB)
+        base_records = (
+            [{"date": TODAY, "model": "gemini", "size": "M", "work": "feature",
+              "tags": ["dotnet"], "files_changed": 4, "repo": "app", "score": 0.82}] * 6
+            + [{"date": TODAY, "model": "sonnet", "size": "M", "work": "feature",
+                "tags": ["dotnet"], "files_changed": 4, "repo": "app", "score": 0.85}] * 6
+        )
+        reasons, kinds = [], []
+        with mock.patch.object(route, "quota_remaining", return_value={"Gemini": 80}), \
+                mock.patch.object(route, "load_scores", return_value=base_records):
+            size, target = route.select_target(LEARNER_CFG, info, 1, reasons, kinds, repo="app")
+        self.assertEqual(("M", "neon"), (size, target["model"]))
+        self.assertIn("exploring", kinds)
+
+        # Once neon repeatedly scores poorly (0.2 across >= minSamples), its std shrinks and sonnet wins cleanly
+        poor_neon = [{"date": TODAY, "model": "neon", "size": "M", "work": "feature",
+                      "tags": ["dotnet"], "files_changed": 4, "repo": "app", "score": 0.2}] * 4
+        reasons2, kinds2 = [], []
+        with mock.patch.object(route, "quota_remaining", return_value={"Gemini": 80}), \
+                mock.patch.object(route, "load_scores", return_value=base_records + poor_neon):
+            size2, target2 = route.select_target(LEARNER_CFG, info, 1, reasons2, kinds2, repo="app")
+        self.assertEqual(("M", "sonnet"), (size2, target2["model"]))
+        self.assertNotIn("exploring", kinds2)
+        self.assertTrue(any(r.startswith("learned ") for r in reasons2))
+
+    def test_escalation_waits_for_unscored_models_then_escalates_when_all_confident_and_weak(self):
+        info = {"work": "feature", "tags": ["dotnet"], "files": 4.0}
+        weak_two = (
+            [{"date": TODAY, "model": "gemini", "size": "M", "work": "feature",
+              "tags": ["dotnet"], "files_changed": 4, "repo": "app", "score": 0.2}] * 4
+            + [{"date": TODAY, "model": "sonnet", "size": "M", "work": "feature",
+                "tags": ["dotnet"], "files_changed": 4, "repo": "app", "score": 0.25}] * 4
+        )
+        # neon at M still has 0 samples -> try neon at M before escalating to L
+        reasons, kinds = [], []
+        with mock.patch.object(route, "quota_remaining", return_value={"Gemini": 80}), \
+                mock.patch.object(route, "load_scores", return_value=weak_two):
+            size, target = route.select_target(LEARNER_CFG, info, 1, reasons, kinds, repo="app")
+        self.assertEqual(("M", "neon"), (size, target["model"]))
+        self.assertNotIn("escalated", kinds)
+        self.assertIn("exploring", kinds)
+
+        # All three M models have >= minSamples and low predicted mean -> escalate to L
+        weak_all = weak_two + [
+            {"date": TODAY, "model": "neon", "size": "M", "work": "feature",
+             "tags": ["dotnet"], "files_changed": 4, "repo": "app", "score": 0.2}
+        ] * 4 + [
+            {"date": TODAY, "model": "sonnet", "size": "L", "work": "feature",
+             "tags": ["dotnet"], "files_changed": 4, "repo": "app", "score": 0.9}
+        ] * 4
+        reasons2, kinds2 = [], []
+        with mock.patch.object(route, "quota_remaining", return_value={"Gemini": 80}), \
+                mock.patch.object(route, "load_scores", return_value=weak_all):
+            size2, target2 = route.select_target(LEARNER_CFG, info, 1, reasons2, kinds2, repo="app")
+        self.assertEqual("L", size2)
+        self.assertIn("escalated", kinds2)
+        self.assertTrue(any("on M, up one size" in r and "predicted" in r for r in reasons2))
+
+    def test_plan_info_extracts_files_and_route_plan_passes_repo(self):
+        text = "## Effort\n- Size: M\n- Risk: low\n- Files: 5\n- Work: feature\n- Tags: python, routing\n"
+        info = route.plan_info(text)
+        self.assertEqual(5.0, info["files"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = Path(tmp) / "task.md"
+            plan.write_text(text, encoding="utf-8")
+            cfg = {**LEARNER_CFG, "riskBump": {"high": 1}, "prompt": "do {plan}",
+                   "clis": {"agy": "agy {model} {prompt}", "claude": "claude {model} {prompt}"}}
+            with mock.patch.object(route, "repo_name", return_value="claude-model-router") as rn, \
+                    mock.patch.object(route, "quota_remaining", return_value={"Gemini": 80}), \
+                    mock.patch.object(route, "load_scores", return_value=[]):
+                routed = route.route_plan(plan, cfg)
+            rn.assert_called_once_with(plan)
+            self.assertEqual("M", routed["size"])
+            self.assertIn("Route kind: exploring", plan.read_text(encoding="utf-8"))
+
+    def test_disabling_learner_preserves_legacy_fixed_rule_routing(self):
+        legacy_cfg = {**LEARNER_CFG, "learner": {"enabled": False}}
+        records = [score("gemini", 0.7)] * 3 + [score("sonnet", 0.9)] * 3
+        reasons, kinds = [], []
+        with mock.patch.object(route, "quota_remaining", return_value={"Gemini": 80}), \
+                mock.patch.object(route, "load_scores", return_value=records), \
+                mock.patch.object(route, "date", FixedDate):
+            size, target = route.select_target(legacy_cfg, INFO, 1, reasons, kinds, repo="app")
+        self.assertEqual(("M", "sonnet"), (size, target["model"]))
+        self.assertEqual([], kinds)
+        self.assertTrue(any(r.startswith("best score 0.90") for r in reasons))
+
+    def test_forced_records_and_default_routing_json_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(route, "DATA", Path(tmp)), \
+                    mock.patch.object(route, "CONFIG", Path(tmp) / "routing.json"):
+                default_cfg = route.load_config()
+        self.assertEqual({"enabled": True, "alpha": 0.35, "ridge": 1.0, "prior": 0.75}, default_cfg["learner"])
+
+        forced = [score("gemini", 0.0, kind="forced"), score("gemini", 0.0, kind="exploring+forced")]
+        pred = learner.predict(forced, "gemini", "M", INFO, "app", LEARNER_CFG)
+        self.assertEqual(0, pred["n"])
+        self.assertAlmostEqual(0.75, pred["mean"])
 
 
 class ParseTargetTests(unittest.TestCase):
@@ -576,7 +784,32 @@ class FixRoundTests(unittest.TestCase):
 
         info = {"tags": [], "model": "sonnet", "route_kind": None, "routed_size": routed_size}
         argv = ["main.py", str(self.plan), "--base", "master"] + (["--target", "claude:sonnet"] if forced else [])
-        with mock.patch.object(sys, "argv", argv),                 mock.patch.object(pipeline, "load_config", return_value=FIX_CFG),                 mock.patch.object(pipeline, "doctor", return_value=([], [])),                 mock.patch.object(pipeline, "parse_target", return_value=SONNET),                 mock.patch.object(pipeline, "route_plan", fake_route),                 mock.patch.object(pipeline, "ensure_plans_excluded"),                 mock.patch.object(pipeline, "git", fake_git),                 mock.patch.object(pipeline.shutil, "copyfile", fake_copy),                 mock.patch.object(pipeline, "plan_info", return_value=info),                 mock.patch.object(pipeline, "add_recalled_learnings"),                 mock.patch.object(pipeline, "add_memory_decisions"),                 mock.patch.object(pipeline.tips, "append_to_plan"),                 mock.patch.object(pipeline, "repo_name", return_value="repo"),                 mock.patch.object(pipeline, "implementer_argv", side_effect=lambda c, t, p: ["x", p]),                 mock.patch.object(pipeline, "run_implementer", fake_run),                 mock.patch.object(pipeline, "set_routing_fields"),                 mock.patch.object(pipeline, "record_score", return_value=""),                 mock.patch.object(pipeline, "record_learning"),                 mock.patch.object(pipeline, "run_review", fake_review),                 mock.patch.object(Path, "read_text", return_value=plan_text),                 mock.patch("sys.stdout", mock.MagicMock()):
+        patches = [
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(pipeline, "load_config", return_value=FIX_CFG),
+            mock.patch.object(pipeline, "doctor", return_value=([], [])),
+            mock.patch.object(pipeline, "parse_target", return_value=SONNET),
+            mock.patch.object(pipeline, "route_plan", fake_route),
+            mock.patch.object(pipeline, "ensure_plans_excluded"),
+            mock.patch.object(pipeline, "git", fake_git),
+            mock.patch.object(pipeline.shutil, "copyfile", fake_copy),
+            mock.patch.object(pipeline, "plan_info", return_value=info),
+            mock.patch.object(pipeline, "add_recalled_learnings"),
+            mock.patch.object(pipeline, "add_memory_decisions"),
+            mock.patch.object(pipeline.tips, "append_to_plan"),
+            mock.patch.object(pipeline, "repo_name", return_value="repo"),
+            mock.patch.object(pipeline, "implementer_argv", side_effect=lambda c, t, p: ["x", p]),
+            mock.patch.object(pipeline, "run_implementer", fake_run),
+            mock.patch.object(pipeline, "set_routing_fields"),
+            mock.patch.object(pipeline, "record_score", return_value=""),
+            mock.patch.object(pipeline, "record_learning"),
+            mock.patch.object(pipeline, "run_review", fake_review),
+            mock.patch.object(Path, "read_text", return_value=plan_text),
+            mock.patch("sys.stdout", mock.MagicMock()),
+        ]
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
             pipeline.main()
         return fixes, reviews_called, routes
 
