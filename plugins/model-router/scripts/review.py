@@ -38,7 +38,9 @@ DEPENDENCY_DIRS = {"node_modules", ".venv", "venv"}
 ENV_FILE_RE = re.compile(r"^\.env(\..+)?$")
 # A base failure counts as BASELINE_FAIL only when both runs end with these same lines (paths and timings aside)
 FAILURE_TAIL_LINES = 20
-DURATION_RE = re.compile(r"\d+(\.\d+)?\s*(ms|s|sec|secs|seconds|m|min)\b")
+# Timings that differ between two runs of the same failure: "1.2s", "1.23 Seconds", "Time Elapsed 00:00:03.27"
+DURATION_RE = re.compile(r"\b\d+:\d{2}:\d{2}(\.\d+)?\b|\d+(\.\d+)?\s*(ms|s|sec|secs|seconds|m|min|minutes)\b",
+                         re.IGNORECASE)
 # How deep to look for DEPENDENCY_DIRS inside another ignored folder; deeper or under .git is not searched
 DEPENDENCY_SEARCH_DEPTH = 3
 MAX_DIFF_CHARS = 200_000
@@ -287,15 +289,14 @@ def baseline_passes(command, repo, base, timeout):
             print("warning: could not create the baseline worktree; baseline check skipped", file=sys.stderr)
             return None, ""
         passed, output = run_build(command, folder, timeout)
-        # The base ran in a temp folder: name it like the checkout so its output compares with the change's
-        for spelling in (str(folder), folder.as_posix()):
-            output = output.replace(spelling, top)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
         git_quiet(["worktree", "prune"], repo)
     if output.endswith(f"timed out after {timeout}s") and not passed:
         print("warning: the command timed out on the base commit; baseline unknown", file=sys.stderr)
         return None, output
+    # The base ran in a temp folder: mask it as <root> so its output compares with the change's (masked the same way)
+    output = comparable(output, folder)
     if not passed:
         installed = local_setup(repo)
         if installed:
@@ -305,6 +306,15 @@ def baseline_passes(command, repo, base, timeout):
         return False, output
     save_baseline(key, True)
     return True, output
+
+
+def comparable(output, root):
+    """Output made comparable across checkouts: a line cut short by the BUILD_OUTPUT_CHARS tail is dropped, slashes
+    are forward, and the checkout folder (any case, either slash) reads <root>."""
+    if len(output) >= BUILD_OUTPUT_CHARS:
+        output = output.split("\n", 1)[1] if "\n" in output else ""
+    output = output.replace("\\", "/")
+    return re.sub(re.escape(Path(root).resolve().as_posix()), "<root>", output, flags=re.IGNORECASE)
 
 
 def failure_tail(output):
@@ -360,7 +370,7 @@ def build_gate(plan, info, repo, base, round_number, cfg, name):
         repo_commands.remember(name, "build", info["build"])
         return None
     base_passed, base_output = baseline_passes(info["build"], repo, base, BUILD_TIMEOUT_SECONDS)
-    if base_passed is False and same_failure(output, base_output, "build"):
+    if base_passed is False and same_failure(comparable(output, repo), base_output, "build"):
         return baseline_failure(plan, info, repo, base, round_number, "build", info["build"], output, base_output)
     files, lines = diff_size(base, repo)
     plan.with_name(plan.stem + ".review.md").write_text(
@@ -389,7 +399,7 @@ def test_gate(plan, info, repo, base, round_number, cfg, name):
         repo_commands.remember(name, "test", command)
         return None
     base_passed, base_output = baseline_passes(command, repo, base, cfg["gates"]["testTimeoutSeconds"])
-    if base_passed is False and same_failure(output, base_output, "tests"):
+    if base_passed is False and same_failure(comparable(output, repo), base_output, "tests"):
         return baseline_failure(plan, info, repo, base, round_number, "test", command, output, base_output)
     files, lines = diff_size(base, repo)
     plan.with_name(plan.stem + ".review.md").write_text(
