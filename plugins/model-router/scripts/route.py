@@ -288,7 +288,10 @@ def pick_best(targets, records, size, info, cfg, costs=None, cost_weight=0.0):
             best_idx = min(range(len(targets)), key=lambda i: (float(costs[i]), i))
             return targets[best_idx], None, 0, None
         return targets[0], None, 0, None
-    _, _, avg, n, label, target = max(scored, key=lambda s: (s[0], s[1]))
+    # Never let a sub-threshold cheap model out-utility a passing model and trigger spurious escalation
+    threshold = cfg["scoring"]["escalateBelow"]
+    eligible = [s for s in scored if s[2] >= threshold] or scored
+    _, _, avg, n, label, target = max(eligible, key=lambda s: (s[0], s[1]))
     return target, avg, n, label
 
 

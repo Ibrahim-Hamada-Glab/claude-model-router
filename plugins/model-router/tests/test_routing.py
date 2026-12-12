@@ -2528,6 +2528,16 @@ class DialAndSavingsTests(unittest.TestCase):
         self.assertEqual("M", sz_ne)
         self.assertNotIn("escalated", kinds_ne)
 
+        # Sub-threshold cheap model (0.55, util 0.5125) must not out-utility a passing model (0.68, util 0.4925)
+        # and cause spurious escalation from M to L
+        mixed = [score("gemini", 0.55)] * 3 + [score("sonnet", 0.68)] * 3
+        reasons_mx, kinds_mx = [], []
+        with mock.patch.object(route, "quota_remaining", return_value={"Gemini": 100.0, "Claude": 100.0}), \
+                mock.patch.object(route, "load_scores", return_value=mixed):
+            sz_mx, tgt_mx = route.select_target(legacy_cfg, INFO, 1, reasons_mx, kinds_mx, dial="balanced")
+        self.assertEqual(("M", "sonnet"), (sz_mx, tgt_mx["model"]))
+        self.assertNotIn("escalated", kinds_mx)
+
     def test_cmd_dial_persists_mode_and_pipeline_forwards_dial(self):
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp) / "data"
