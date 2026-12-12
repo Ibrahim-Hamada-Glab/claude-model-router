@@ -1524,7 +1524,9 @@ class ContainerTests(unittest.TestCase):
                                                                         "first_confirmed": ""}),                 mock.patch.object(pipeline, "record_learning"):
             verdict, _ = pipeline.run(args, self.CONTAINER_CFG)
         self.assertEqual("PASS", verdict)
-        self.assertTrue(container.host_auto_denied())
+        # The saved denial is keyed by machine; check it under the same fake key the run used
+        with mock.patch.object(container, "host_auto_key", return_value="win32-19045|1.5.29"):
+            self.assertTrue(container.host_auto_denied())
         self.assertEqual(2, runner.call_count)
         self.assertEqual("docker", runner.call_args_list[1].args[1][0])
         commit_all.assert_called_once()
