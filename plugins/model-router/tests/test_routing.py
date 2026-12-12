@@ -2042,6 +2042,31 @@ class ReviewQualityTests(unittest.TestCase):
                 self.assertEqual("TEST_FAIL", res["verdict"])
             record.assert_not_called()
 
+    def test_clean_first_pass_skips_verifier(self):
+        clean = "## Checklist\n1. MET — ok\n\n## Findings\nNo issues found.\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = Path(tmp) / "t.md"
+            plan.write_text("# t\n\n## Effort\n- Size: M\n\n## Routing\n- CLI: claude\n- Model: m\n", encoding="utf-8")
+            with mock.patch.object(review, "git", return_value="x"), \
+                    mock.patch.object(review, "load_config", return_value={"reviewers": {"claude": {"model": "opus"}}}), \
+                    mock.patch.object(review, "diff_size", return_value=(1, 1)), \
+                    mock.patch.object(review, "first_pass", return_value=(clean, "agy / m")), \
+                    mock.patch.object(review, "run_claude") as verifier, \
+                    mock.patch.object(review, "record_score", return_value="scored") as record, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                result = review.run_review(plan, "master", 0)
+            verifier.assert_not_called()
+            record.assert_called_once()
+            self.assertEqual("PASS", result["verdict"])
+            self.assertEqual(0, result["bugs"])
+            self.assertIn("Verifier: skipped (clean first pass)", plan.with_name("t.review.md").read_text(encoding="utf-8"))
+
+    def test_findings_or_not_met_still_runs_verifier(self):
+        self.assertFalse(review.clean_first_pass("## Checklist\n1. NOT MET — missing\n\n## Findings\nNo issues found.\n"))
+        self.assertFalse(review.clean_first_pass("## Checklist\n1. MET\n\n## Findings\n1. High a.py:1 bug\n"))
+        self.assertFalse(review.clean_first_pass("## Findings\nNo issues found.\n"))
+        self.assertTrue(review.clean_first_pass("## Checklist\n1. MET\n\n## Findings\nNo issues found.\n"))
+
 
 class BugFixRoundTests(unittest.TestCase):
     TARGET = {"cli": "claude", "model": "m"}

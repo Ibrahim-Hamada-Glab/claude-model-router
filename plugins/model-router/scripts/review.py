@@ -134,6 +134,16 @@ def serious_count(confirmed):
     return len(SERIOUS_RE.findall(confirmed or ""))
 
 
+def clean_first_pass(review_text):
+    """True only when Pass 1 has a Checklist with no NOT MET items and Findings is explicitly 'No issues found.'."""
+    checklist = (section(review_text, "## Checklist") or "").strip()
+    findings = (section(review_text, "## Findings") or "").strip()
+    if not checklist or "NOT MET" in checklist.upper():
+        return False
+    return (bool(findings) and "no issues found" in findings.lower()
+            and not FINDING_RE.search(findings) and not ITEM_RE.search(findings))
+
+
 def out_of_plan(changed, planned):
     def matches(path):
         path = path.lower()
@@ -472,17 +482,23 @@ def run_review(plan, base, round_number, score=True):
 
     spec = (f"Approved plan:\n{plan_text}\n\n{scope}\n\nDiff ({base}...HEAD):\n{diff}")
     review, reviewer = first_pass(REVIEW_PROMPT + "\n" + spec, repo, plan, info, cfg)
-    verifier_model = cfg["reviewers"]["claude"]["model"]
-    verified = run_claude(VERIFY_PROMPT + "\n" + spec + "\n\nReviewer report:\n" + review, repo, verifier_model)
+    if clean_first_pass(review) and not scope_violations:
+        checklist = (section(review, "## Checklist") or "").strip()
+        verifier_label = "skipped (clean first pass)"
+        verified = f"## Checklist\n{checklist}\n\n## Confirmed\nNone.\n\nVERDICT: PASS; BUGS: 0"
+    else:
+        verifier_model = cfg["reviewers"]["claude"]["model"]
+        verifier_label = f"claude / {verifier_model}"
+        verified = run_claude(VERIFY_PROMPT + "\n" + spec + "\n\nReviewer report:\n" + review, repo, verifier_model)
 
     report_path = plan.with_name(plan.stem + ".review.md")
     report_path.write_text(
         f"# Review of {plan.name} (round {round_number})\n\n"
         f"Implementer: {info['cli'] or '?'} / {info['model'] or '?'} | Reviewer: {reviewer} | "
-        f"Verifier: claude / {verifier_model} | Diff: {files} files, {lines} lines\n\n{scope}\n\n{verified}\n\n"
+        f"Verifier: {verifier_label} | Diff: {files} files, {lines} lines\n\n{scope}\n\n{verified}\n\n"
         f"<details><summary>First-pass review ({reviewer})</summary>\n\n{review}\n\n</details>\n",
         encoding="utf-8", newline="")
-    print(f"{scope}\nReviewer: {reviewer}; verifier: claude / {verifier_model}\n\n{verified}\n\nreport: {report_path}")
+    print(f"{scope}\nReviewer: {reviewer}; verifier: {verifier_label}\n\n{verified}\n\nreport: {report_path}")
 
     match = VERDICT_RE.search(verified)
     if not match:
