@@ -27,6 +27,20 @@ import land  # noqa: E402
 import learner  # noqa: E402
 
 
+_DATA_DIR = tempfile.TemporaryDirectory()
+_DATA_PATCH = mock.patch.object(route, "DATA", Path(_DATA_DIR.name))
+
+
+def setUpModule():
+    # Run-status files and other DATA writes from pipeline.main tests stay out of the real data folder
+    _DATA_PATCH.start()
+
+
+def tearDownModule():
+    _DATA_PATCH.stop()
+    _DATA_DIR.cleanup()
+
+
 CFG = {
     "sizes": ["S", "M", "L", "XL"],
     "headless": {"agy": ["agy"], "claude": ["claude"]},
@@ -2933,6 +2947,71 @@ class TokenSavingsTests(unittest.TestCase):
                     mock.patch.object(learner, "date", FixedDate):
                 route.select_target(cfg, route.plan_info(text), 1, reasons, [], repo="app")
             self.assertEqual(not learned, "learner off: %d of 30 scores" % count in reasons)
+
+
+class RunStatusTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patcher = mock.patch.object(route, "DATA", Path(self.tmp.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_write_merges_fields(self):
+        route.write_run_status("t", status=route.RUNNING, pid=1)
+        route.write_run_status("t", status="PASS", result="ok")
+        self.assertEqual({"status": "PASS", "pid": 1, "result": "ok"}, route.read_run_status("t"))
+
+    def test_own_process_is_alive(self):
+        self.assertTrue(route.pid_alive(os.getpid()))
+
+    def test_wait_returns_once_the_run_ends(self):
+        route.write_run_status("t", status=route.RUNNING, pid=os.getpid())
+        sleeps = []
+
+        def finish(_):
+            sleeps.append(1)
+            route.write_run_status("t", status="PASS", result="branch ai/t")
+
+        self.assertEqual("PASS", route.wait_for_run("t", sleep=finish)["status"])
+        self.assertEqual(1, len(sleeps))
+
+    def test_wait_marks_a_dead_running_process_crashed(self):
+        route.write_run_status("t", status=route.RUNNING, pid=999999)
+        with mock.patch.object(route, "pid_alive", return_value=False):
+            status = route.wait_for_run("t", sleep=lambda _: self.fail("must not wait"))
+        self.assertEqual("crashed", status["status"])
+
+    def test_wait_without_a_run_exits(self):
+        with self.assertRaises(SystemExit):
+            route.wait_for_run("missing", sleep=lambda _: None)
+
+    def run_main(self, outcome):
+        argv = ["pipeline.py", str(Path(self.tmp.name) / "t.md"), "--base", "master"]
+        with mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(pipeline, "load_config", return_value={"notify": {"enabled": False}}), \
+                mock.patch.object(pipeline, "notify"), \
+                mock.patch.object(pipeline, "run", side_effect=outcome):
+            try:
+                pipeline.main()
+            except SystemExit:
+                pass
+        return route.read_run_status("t")
+
+    def test_pipeline_records_its_verdict(self):
+        status = self.run_main(lambda args, cfg: ("PASS", "branch ai/t, 0 fix rounds"))
+        self.assertEqual(("PASS", "branch ai/t, 0 fix rounds", os.getpid()),
+                         (status["status"], status["result"], status["pid"]))
+        self.assertIsNotNone(status["ended"])
+
+    def test_pipeline_records_a_stop(self):
+        def stop(args, cfg):
+            raise SystemExit("doctor failed, nothing started")
+        status = self.run_main(stop)
+        self.assertEqual(("STOPPED", "doctor failed, nothing started"), (status["status"], status["result"]))
+
+    def test_dry_run_is_recorded(self):
+        self.assertEqual("DRY_RUN", self.run_main(lambda args, cfg: None)["status"])
 
 
 if __name__ == "__main__":

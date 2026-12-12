@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from datetime import datetime
 from collections import deque
 from pathlib import Path
 
@@ -29,7 +30,7 @@ from notify import notify  # noqa: E402
 from review import MAX_FIX_ROUNDS, git, run_review  # noqa: E402
 # The user's post-commit review hook and the plugin's learn.py stop hook must do nothing inside implementer runs
 HEADLESS_ENV = {"CLAUDE_CODE_REVIEW_ACTIVE": "1", "MODEL_ROUTER_HEADLESS": "1"}
-from route import LEARNINGS_HEADER, claude_env, doctor, load_config, parse_target, plan_info, record_score, repo_name, route_plan, set_routing_fields  # noqa: E402
+from route import RUNNING, write_run_status, LEARNINGS_HEADER, claude_env, doctor, load_config, parse_target, plan_info, record_score, repo_name, route_plan, set_routing_fields  # noqa: E402
 
 PLANS_EXCLUDE = ".plans/"
 LEARN = Path(__file__).resolve().with_name("learn.py")
@@ -493,18 +494,34 @@ def main():
 
     cfg = load_config()
     task = Path(args.plan).stem
+    set_status(task, task=task, plan=str(Path(args.plan).resolve()), pid=os.getpid(), status=RUNNING,
+               started=datetime.now().isoformat(timespec="seconds"), result=None, ended=None)
     try:
         result = run(args, cfg)
     except SystemExit as stop:
-        if isinstance(stop.code, str) and stop.code or isinstance(stop.code, int) and stop.code:
+        failed = isinstance(stop.code, str) and stop.code or isinstance(stop.code, int) and stop.code
+        if failed:
             notify(f"model-router: {task} STOPPED", str(stop.code).splitlines()[0], cfg)
+        set_status(task, status="STOPPED" if failed else "DONE", result=str(stop.code) if failed else None,
+                   ended=datetime.now().isoformat(timespec="seconds"))
         raise
     except (Exception, KeyboardInterrupt) as error:
         notify(f"model-router: {task} STOPPED", f"{type(error).__name__}: {error}".splitlines()[0], cfg)
+        set_status(task, status="STOPPED", result=f"{type(error).__name__}: {error}",
+                   ended=datetime.now().isoformat(timespec="seconds"))
         raise
+    verdict, summary = result or ("DRY_RUN", "stopped before starting the model")
     if result:
-        verdict, summary = result
         notify(f"model-router: {task} {verdict}", summary, cfg)
+    set_status(task, status=verdict, result=summary, ended=datetime.now().isoformat(timespec="seconds"))
+
+
+def set_status(run_name, **fields):
+    """Run status for 'route.py wait'; a write failure only warns and never stops the pipeline."""
+    try:
+        write_run_status(run_name, **fields)
+    except (OSError, ValueError) as error:
+        print(f"warning: cannot write run status for {run_name}: {error}", file=sys.stderr)
 
 
 def run(args, cfg):
