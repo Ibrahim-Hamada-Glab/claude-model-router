@@ -205,7 +205,8 @@ Default routes:
 | `quota.minRemainingPct` | Quota threshold for agy pools (default 25) |
 | `learner` | Contextual LinUCB learner (`enabled`, `alpha`, `ridge`, `prior`, `minScores`: scores needed before it runs, default 30); set `"enabled": false` for legacy fixed rules |
 | `scoring` | `minSamples`, `escalateBelow`, penalties, `halfLifeDays`, `exploreEvery` and `exploreLowRisk` (legacy mode: explore every Nth task, and every low-risk task of these sizes, with the least-tried model) |
-| `sizeFileLimits` | Files per size, used by planner calibration |
+| `sizeCheck` | `enabled`, `maxSize`: route a plan up when it lists more files than its Size allows (default on, capped at L) |
+| `sizeFileLimits` | Files per size, used by the size check and planner calibration |
 | `pipeline` | Branch prefix, timeout, implementer and fix-round prompts |
 
 ## Dashboard

@@ -79,6 +79,49 @@ def number(value):
         return None
 
 
+FILES_HEADING_RE = re.compile(r"^#+\s*Files\b(.*?)(?=^#+\s|\Z)", re.M | re.S | re.I)
+FILES_BULLET_RE = re.compile(r"^\s*[-*]\s*\*\*Files\*\*(.*?)(?=^#+\s|^\s*[-*]\s*\*\*\w|\Z)", re.M | re.S | re.I)
+PATH_RE = re.compile(r"[\w.\-/\\]+\.[A-Za-z][\w]{0,7}\b")
+
+
+def planned_paths(plan_text):
+    m = FILES_HEADING_RE.search(plan_text) or FILES_BULLET_RE.search(plan_text)
+    if not m:
+        return None
+    paths = {p.replace("\\", "/").strip("./").lower() for p in PATH_RE.findall(m.group(1))}
+    return paths or None
+
+
+def size_from_files(cfg, count):
+    """First size whose file limit fits count; the size after the last limited one when count exceeds all."""
+    if not count:
+        return None
+    sizes, limits = cfg["sizes"], cfg.get("sizeFileLimits", {})
+    limited = [s for s in sizes if s in limits]
+    for size in limited:
+        if limits[size] >= count:
+            return size
+    return sizes[min(sizes.index(limited[-1]) + 1, len(sizes) - 1)] if limited else None
+
+
+def checked_level(cfg, info, plan_text, reasons):
+    """Level of the declared size, raised when the plan lists more files than that size allows."""
+    sizes, planned = cfg["sizes"], info["planned_size"]
+    check = cfg.get("sizeCheck", {})
+    if not check.get("enabled", True):
+        return sizes.index(planned)
+    count = max(len(planned_paths(plan_text) or ()), int(info["files"] or 0))
+    file_size = size_from_files(cfg, count)
+    cap = check.get("maxSize", "L")
+    if file_size and cap in sizes and sizes.index(file_size) > sizes.index(cap):
+        file_size = cap
+    if file_size and sizes.index(file_size) > sizes.index(planned):
+        limit = cfg.get("sizeFileLimits", {}).get(planned)
+        reasons.append(f"plan lists {count} files (> {planned} limit {limit}): routed as {file_size}")
+        return sizes.index(file_size)
+    return sizes.index(planned)
+
+
 def plan_info(text):
     effort, routing = section(text, EFFORT_HEADER), section(text, ROUTING_HEADER)
     tags = re.split(r"[,\s]+", (field_line(effort, "Tags") or "").replace("`", "").lower())
@@ -312,12 +355,13 @@ def parse_target(text, cfg):
 def route_plan(plan, cfg, escalate=False, forced=None, dial=None):
     """Pick size and target; forced ({cli, model} from --target) skips selection and is scored as forced."""
     plan = Path(plan)
-    info = plan_info(plan.read_text(encoding="utf-8-sig"))
+    text = plan.read_text(encoding="utf-8-sig")
+    info = plan_info(text)
     sizes = cfg["sizes"]
     if info["planned_size"] not in sizes:
         sys.exit(f"{plan}: missing '{EFFORT_HEADER}' block with '- Size: {'|'.join(sizes)}'")
-    level = sizes.index(info["planned_size"]) + cfg["riskBump"].get(info["risk"], 0)
     reasons = [f"size {info['planned_size']}, risk {info['risk'] or 'n/a'}"]
+    level = checked_level(cfg, info, text, reasons) + cfg["riskBump"].get(info["risk"], 0)
     if escalate and info["routed_size"] in sizes:
         level = sizes.index(info["routed_size"]) + 1
         reasons.append("escalated")

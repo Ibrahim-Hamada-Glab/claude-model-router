@@ -22,7 +22,7 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from route import claude_env, load_config, plan_info, pool_ok, quota_remaining, record_score, repo_name, section  # noqa: E402
+from route import claude_env, planned_paths, load_config, plan_info, pool_ok, quota_remaining, record_score, repo_name, section  # noqa: E402
 import repo_commands  # noqa: E402
 import route  # noqa: E402
 import tips  # noqa: E402
@@ -48,12 +48,9 @@ MAX_FIX_ROUNDS = 2
 READ_ONLY_TOOLS = "Read,Grep,Glob"
 WRITE_TOOLS = "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch"
 VERDICT_RE = re.compile(r"VERDICT:\s*(PASS|FAIL)\s*;\s*BUGS:\s*(\d+)", re.I)
-FILES_HEADING_RE = re.compile(r"^#+\s*Files\b(.*?)(?=^#+\s|\Z)", re.M | re.S | re.I)
-FILES_BULLET_RE = re.compile(r"^\s*[-*]\s*\*\*Files\*\*(.*?)(?=^#+\s|^\s*[-*]\s*\*\*\w|\Z)", re.M | re.S | re.I)
 SERIOUS_RE = re.compile(r"^\s*[-*]\s*\**\s*(critical|high|medium)\b", re.M | re.I)
 FINDING_RE = re.compile(r"^\s*\d+[.)]\s", re.M)
 ITEM_RE = re.compile(r"^\s*(?:[-*]|\d+[.)])\s", re.M)
-PATH_RE = re.compile(r"[\w.\-/\\]+\.[A-Za-z][\w]{0,7}\b")
 
 COMMON_RULES = """Project rules:
 - Report real defects only, with severity (high/medium/low), file:line and a concrete failing scenario. No style nits, no praise.
@@ -121,14 +118,6 @@ def executable(name):
 
 
 # ---------- free pre-checks ----------
-
-def planned_paths(plan_text):
-    m = FILES_HEADING_RE.search(plan_text) or FILES_BULLET_RE.search(plan_text)
-    if not m:
-        return None
-    paths = {p.replace("\\", "/").strip("./").lower() for p in PATH_RE.findall(m.group(1))}
-    return paths or None
-
 
 def serious_count(confirmed):
     return len(SERIOUS_RE.findall(confirmed or ""))

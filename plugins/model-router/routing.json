@@ -2,6 +2,7 @@
   "sizes": ["S", "M", "L", "XL"],
   "riskBump": { "high": 1 },
   "sizeFileLimits": { "S": 2, "M": 5, "L": 12 },
+  "sizeCheck": { "enabled": true, "maxSize": "L" },
   "prompt": "Implement {plan} exactly. Build before every commit.",
   "clis": {
     "agy":    "agy --model {model} -i \"{prompt}\"",

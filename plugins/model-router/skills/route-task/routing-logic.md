@@ -1,6 +1,6 @@
 # Routing logic and trying another model
 
-4. Routing logic (for explaining results): risk high bumps one size. A size's models are its `routes` plus `candidates`
+4. Routing logic (for explaining results): a plan listing more files (Files section or `- Files: N`, whichever is larger) than its Size's `sizeFileLimits` is routed at the size that fits, at most `sizeCheck.maxSize` (L); then risk high bumps one size. A size's models are its `routes` plus `candidates`
    with enough quota (25% in `agy usage`; Claude has no pool). The quality/cost `dial` (`quality` = `0.0`, `balanced` = `0.25`
    default, `save` = `0.5`, or `0.0`-`1.0` via `dial.mode`, `route.py dial`, or `--dial`) sets `cost_weight`; each target's
    effective cost combines its `cost` (else `defaultCostByCli`) with `(100 - remainingPct) / 100 * quotaWeight`. By default

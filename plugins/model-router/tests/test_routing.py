@@ -33,6 +33,7 @@ CFG = {
     "clis": {"agy": "agy", "claude": "claude"},
     "quota": {"minRemainingPct": 25},
     "learner": {"enabled": False},
+    "sizeFileLimits": {"S": 2, "M": 5, "L": 12},
     "scoring": {"minSamples": 3, "escalateBelow": 0.6, "halfLifeDays": 60, "exploreEvery": 5},
     "routes": {size: [{"cli": "agy", "model": "gemini", "pool": "Gemini"}, {"cli": "claude", "model": "sonnet"}]
                for size in ["S", "M", "L", "XL"]},
@@ -55,6 +56,52 @@ class FixedDate(route.date):
 def score(model, value, size="M", kind="primary"):
     return {"size": size, "model": model, "score": value, "date": TODAY, "work": "feature", "tags": ["dotnet"],
             "route_kind": kind}
+
+
+class SizeCheckTests(unittest.TestCase):
+    def plan(self, size, listed=0, files=None, risk=None):
+        paths = "".join(f"- a{i}.py\n" for i in range(listed))
+        text = f"## Files\n{paths}\n## Effort\n- Size: {size}\n"
+        text += f"- Risk: {risk}\n" if risk else ""
+        text += f"- Files: {files}\n" if files else ""
+        return text
+
+    def level(self, size, listed=0, files=None, cfg=CFG):
+        text = self.plan(size, listed, files)
+        reasons = []
+        return route.checked_level(cfg, route.plan_info(text), text, reasons), reasons
+
+    def test_m_with_seven_files_routes_l(self):
+        level, reasons = self.level("M", 7)
+        self.assertEqual(2, level)
+        self.assertIn("plan lists 7 files (> M limit 5): routed as L", reasons)
+
+    def test_cap_and_xl(self):
+        self.assertEqual(2, self.level("S", 30)[0])
+        self.assertEqual(3, self.level("XL", 30)[0])
+
+    def test_no_change_without_files_or_below_limit(self):
+        self.assertEqual((1, []), self.level("M", 0))
+        self.assertEqual((1, []), self.level("M", 3))
+        self.assertEqual((2, []), self.level("L", 3))
+
+    def test_files_line_larger_than_listed(self):
+        self.assertEqual(2, self.level("M", 3, files=9)[0])
+
+    def test_disabled(self):
+        cfg = dict(CFG, sizeCheck={"enabled": False})
+        self.assertEqual((1, []), self.level("M", 7, cfg=cfg))
+
+    def test_risk_high_adds_after_check(self):
+        text = self.plan("M", 7, risk="high")
+        cfg = dict(CFG, riskBump={"high": 1}, prompt="{plan}")
+        with tempfile.TemporaryDirectory() as d:
+            plan = Path(d) / "p.md"
+            plan.write_text(text, encoding="utf-8")
+            with mock.patch.object(route, "select_target", side_effect=lambda c, i, level, *a, **k: (c["sizes"][level], {"cli": "claude", "model": "m"})), \
+                    mock.patch.object(route, "set_routing_fields"):
+                result = route.route_plan(plan, cfg)
+        self.assertEqual("XL", result["size"] if isinstance(result, dict) else result[0])
 
 
 class RoutingRecordsTests(unittest.TestCase):
