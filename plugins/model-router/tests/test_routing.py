@@ -2115,6 +2115,23 @@ class BaselineTests(unittest.TestCase):
         learning.assert_not_called()
 
 
+class LeanSessionTests(unittest.TestCase):
+    def test_review_session_has_only_read_tools_and_no_mcp_or_skills(self):
+        done = subprocess.CompletedProcess([], 0, stdout=json.dumps({"result": "ok", "usage": {}}), stderr="")
+        with mock.patch.object(review.subprocess, "run", return_value=done) as run:
+            review.run_claude("p", Path("."), "sonnet")
+        argv = run.call_args.args[0]
+        self.assertEqual("Read,Grep,Glob", argv[argv.index("--tools") + 1])
+        self.assertIn("--strict-mcp-config", argv)
+        self.assertIn("--disable-slash-commands", argv)
+
+    def test_claude_implementer_loads_no_mcp_or_skills(self):
+        argv = route.load_config()["headless"]["claude"]
+        self.assertIn("--strict-mcp-config", argv)
+        self.assertIn("--disable-slash-commands", argv)
+        self.assertNotIn("--tools", argv)
+
+
 class ReviewQualityTests(unittest.TestCase):
     def test_planned_paths_reads_bold_bullets_under_files_heading(self):
         plan = "# t\n\n## Files\n- **Create `a/b.py`**\n- **Modify `c.md`**: note\n\n## Steps\n- x.py\n"

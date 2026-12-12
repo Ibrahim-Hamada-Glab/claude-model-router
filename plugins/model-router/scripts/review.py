@@ -46,7 +46,10 @@ DEPENDENCY_SEARCH_DEPTH = 3
 MAX_DIFF_CHARS = 200_000
 MAX_FIX_ROUNDS = 2
 READ_ONLY_TOOLS = "Read,Grep,Glob"
-WRITE_TOOLS = "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch"
+# Only the read tools exist in the session, and no MCP servers or skills are loaded: the default set re-sends about
+# 35k tokens of tool and skill definitions on every turn (measured: ~47k -> ~11k per turn)
+LEAN_SESSION = ["--tools", READ_ONLY_TOOLS, "--allowedTools", READ_ONLY_TOOLS, "--strict-mcp-config",
+                "--disable-slash-commands"]
 VERDICT_RE = re.compile(r"VERDICT:\s*(PASS|FAIL)\s*;\s*BUGS:\s*(\d+)", re.I)
 SERIOUS_RE = re.compile(r"^\s*[-*]\s*\**\s*(critical|high|medium)\b", re.M | re.I)
 FINDING_RE = re.compile(r"^\s*\d+[.)]\s", re.M)
@@ -190,7 +193,7 @@ def reviewer_model(cfg, role, size):
 
 def run_claude(prompt, repo, model):
     """Headless read-only Claude; returns (text, tokens)."""
-    args = ["-p", "--model", model, "--output-format", "json", "--allowedTools", READ_ONLY_TOOLS, "--disallowedTools", WRITE_TOOLS,
+    args = ["-p", "--model", model, "--output-format", "json", *LEAN_SESSION,
             "--add-dir", str(repo.parent)]
     env = claude_env(CLAUDE_CODE_REVIEW_ACTIVE="1")
     result = subprocess.run([executable("claude"), *args], input=prompt, capture_output=True, text=True,

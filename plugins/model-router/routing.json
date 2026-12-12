@@ -10,7 +10,7 @@
   },
   "headless": {
     "agy":    ["agy", "--mode", "auto", "--model", "{model}", "--output-format", "stream-json", "-p", "{prompt}"],
-    "claude": ["claude", "-p", "--model", "{model}", "--permission-mode", "auto", "--output-format", "stream-json", "--verbose", "{prompt}"]
+    "claude": ["claude", "-p", "--model", "{model}", "--permission-mode", "auto", "--strict-mcp-config", "--disable-slash-commands", "--output-format", "stream-json", "--verbose", "{prompt}"]
   },
   "notify": { "enabled": true },
   "gates": { "testTimeoutSeconds": 1800 },
