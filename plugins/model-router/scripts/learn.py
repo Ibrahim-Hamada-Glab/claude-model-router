@@ -44,14 +44,17 @@ EDIT_TOOLS = {"Edit", "Write", "NotebookEdit"}
 SCRATCH_MARKER = "/temp/claude/"  # session scratchpads live under %TEMP%/claude/<id>/
 ERROR_LOG = os.path.join(os.path.expanduser("~"), ".claude", "hooks", "state", "learn-errors.log")
 
+# This script's own path (forward slashes), so the stop-hook instructions work wherever it is installed
+SELF = os.path.abspath(__file__).replace("\\", "/")
+
 STOP_REASON = (
     "Learnings loop: this turn changed code or investigated a repo. Before finishing, run ONE command:\n"
-    '  python ~/.claude/hooks/learn.py add "<repo path>" --type <' + "|".join(TASK_TYPES) + "> "
+    f'  python "{SELF}" add "<repo path>" --type <' + "|".join(TASK_TYPES) + "> "
     '--summary "<task, 1 line>" --approach "<what you did>" --outcome <success|partial|failure> '
     '--worked "<concrete thing that worked>" --failed "<concrete mistake/dead end, or none>" '
     "--confidence <0-1> [--tags a,b] [--supersedes <id of a recalled record this replaces>]\n"
     "Be concrete (file/pattern/command), each field <= 200 chars. If the task taught nothing reusable, "
-    "run: python ~/.claude/hooks/learn.py skip\n"
+    f'run: python "{SELF}" skip\n'
     "After add, ask me to confirm it: Confirm learning <id>? (yes/no)"
 )
 
