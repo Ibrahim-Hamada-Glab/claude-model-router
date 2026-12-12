@@ -32,6 +32,8 @@ BUILD_TIMEOUT_SECONDS = 1200
 BUILD_OUTPUT_CHARS = 3000
 BASELINE_FOLDER = "baseline"
 BASELINE_CACHE = "baseline.json"
+# Ignored folders a fresh base worktree lacks; a base failure next to them may only mean "not installed there"
+DEPENDENCY_DIRS = {"node_modules", ".venv", "venv"}
 MAX_DIFF_CHARS = 200_000
 MAX_FIX_ROUNDS = 2
 READ_ONLY_TOOLS = "Read,Grep,Glob"
@@ -208,9 +210,30 @@ def read_baseline_cache():
         return {}
 
 
+def dependency_folders(repo):
+    """Ignored dependency folders (DEPENDENCY_DIRS, at any depth) in the checkout under review."""
+    out = git_quiet(["ls-files", "--others", "--ignored", "--exclude-standard", "--directory"], repo) or ""
+    return [line for line in out.splitlines() if DEPENDENCY_DIRS & set(line.strip("/").split("/"))]
+
+
+def save_baseline(key, passed):
+    """Add one answer to the cache under its lock: re-read inside the lock so a parallel run's entries survive, and
+    replace the file in one step so a reader never sees it half written."""
+    path = route.DATA / BASELINE_CACHE
+    with repo_commands.locked(path, "baseline answer not cached") as held:
+        if not held:
+            return
+        cache = read_baseline_cache()
+        cache[key] = {"passed": passed, "at": datetime.now().isoformat(timespec="seconds")}
+        temp = path.with_name(path.name + ".tmp")
+        temp.write_text(json.dumps(cache, indent=2), encoding="utf-8")
+        os.replace(temp, path)
+
+
 def baseline_passes(command, repo, base, timeout):
     """(passed, output): does `command` pass on the merge-base of base and HEAD? passed is None when that could not
-    be told (no merge-base, worktree error, timeout). Only True/False answers are cached, per repo, commit and command."""
+    be told (no merge-base, worktree error, timeout, or a base failure where the checkout has dependency folders the
+    fresh base worktree lacks). Only passes are cached, per repo, commit and command: a failure is never trusted later."""
     top = git_quiet(["rev-parse", "--show-toplevel"], repo)
     sha = git_quiet(["merge-base", base, "HEAD"], repo)
     if not top or not sha:
@@ -235,10 +258,15 @@ def baseline_passes(command, repo, base, timeout):
     if output.endswith(f"timed out after {timeout}s") and not passed:
         print("warning: the command timed out on the base commit; baseline unknown", file=sys.stderr)
         return None, output
-    cache[key] = {"passed": passed, "at": datetime.now().isoformat(timespec="seconds")}
-    route.DATA.mkdir(parents=True, exist_ok=True)
-    (route.DATA / BASELINE_CACHE).write_text(json.dumps(cache, indent=2), encoding="utf-8")
-    return passed, output
+    if not passed:
+        installed = dependency_folders(repo)
+        if installed:
+            print(f"warning: the command fails on the base commit, but the base worktree lacks {', '.join(installed)}; "
+                  "baseline unknown", file=sys.stderr)
+            return None, output
+        return False, output
+    save_baseline(key, True)
+    return True, output
 
 
 def baseline_failure(plan, info, repo, base, round_number, kind, command, output, base_output):

@@ -148,15 +148,16 @@ def unlock(fd):
 
 
 @contextmanager
-def locked():
-    """Hold the OS lock on repos.json.lock for a read-modify-write. The lock file itself stays on disk.
-    Yields False (and the caller skips its update) when the lock cannot be taken in time."""
-    lock = REPOS.with_name(REPOS.name + ".lock")
+def locked(target=None, skipped="command not remembered"):
+    """Hold the OS lock on <target>.lock (default repos.json) for a read-modify-write. The lock file itself stays on disk.
+    Yields False (and the caller skips its update, warning `skipped`) when the lock cannot be taken in time."""
+    target = target or REPOS
+    lock = target.with_name(target.name + ".lock")
     try:
         lock.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(lock, os.O_CREAT | os.O_RDWR)
     except OSError as error:
-        print(f"warning: cannot open {lock}: {error}; command not remembered", file=sys.stderr)
+        print(f"warning: cannot open {lock}: {error}; {skipped}", file=sys.stderr)
         yield False
         return
     try:
@@ -164,12 +165,12 @@ def locked():
         try:
             while not try_lock(fd):
                 if time.monotonic() > deadline:
-                    print(f"warning: {lock} is held by another run; command not remembered", file=sys.stderr)
+                    print(f"warning: {lock} is held by another run; {skipped}", file=sys.stderr)
                     yield False
                     return
                 time.sleep(LOCK_POLL_SECONDS)
         except OSError as error:
-            print(f"warning: cannot lock {lock}: {error}; command not remembered", file=sys.stderr)
+            print(f"warning: cannot lock {lock}: {error}; {skipped}", file=sys.stderr)
             yield False
             return
         try:
