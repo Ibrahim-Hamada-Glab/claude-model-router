@@ -2127,6 +2127,18 @@ class LeanSessionTests(unittest.TestCase):
         self.assertIn("--strict-mcp-config", argv)
         self.assertIn("--disable-slash-commands", argv)
 
+    def test_needs_mcp_keeps_mcp_and_skills_for_the_implementer(self):
+        cfg = route.load_config()
+        argv = pipeline.with_mcp(cfg)["headless"]["claude"]
+        self.assertNotIn("--strict-mcp-config", argv)
+        self.assertNotIn("--disable-slash-commands", argv)
+        self.assertIn("--strict-mcp-config", cfg["headless"]["claude"])
+
+    def test_needs_line_is_parsed(self):
+        effort = "# t\n\n## Effort\n- Size: S\n- Needs: `MCP`, skills\n"
+        self.assertEqual(["mcp", "skills"], route.plan_info(effort)["needs"])
+        self.assertEqual([], route.plan_info("# t\n\n## Effort\n- Size: S\n")["needs"])
+
     def test_claude_implementer_loads_no_mcp_or_skills(self):
         argv = route.load_config()["headless"]["claude"]
         self.assertIn("--strict-mcp-config", argv)

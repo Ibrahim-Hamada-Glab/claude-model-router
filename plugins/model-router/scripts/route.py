@@ -150,6 +150,7 @@ def plan_info(text):
         "routed_at": field_line(routing, "Routed at"),
         "build": build_command(text, effort),
         "test": field_line(effort, "Test"),
+        "needs": sorted(t for t in re.split(r"[,\s]+", (field_line(effort, "Needs") or "").replace("`", "").lower()) if t),
     }
 
 

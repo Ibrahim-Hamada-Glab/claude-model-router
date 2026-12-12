@@ -163,6 +163,16 @@ def ensure_plans_excluded(repo):
             f.write(("" if current.endswith("\n") or not current else "\n") + PLANS_EXCLUDE + "\n")
 
 
+# Lean implementer flags from routing.json (no MCP servers, no skills); a plan with '- Needs: mcp' runs without them
+LEAN_IMPLEMENTER_FLAGS = ("--strict-mcp-config", "--disable-slash-commands")
+
+
+def with_mcp(cfg):
+    """Config whose headless claude command keeps MCP servers and skills."""
+    headless = {**cfg["headless"], "claude": [p for p in cfg["headless"]["claude"] if p not in LEAN_IMPLEMENTER_FLAGS]}
+    return {**cfg, "headless": headless}
+
+
 def implementer_argv(cfg, target, prompt):
     """Headless command for a target, or None when its CLI is not installed."""
     argv = [part.format(model=target["model"], prompt=prompt) for part in cfg["headless"][target["cli"]]]
@@ -553,6 +563,9 @@ def run(args, cfg):
     worktree_plan.parent.mkdir(exist_ok=True)
     shutil.copyfile(plan, worktree_plan)
     info = plan_info(worktree_plan.read_text(encoding="utf-8-sig"))
+    if "mcp" in info.get("needs", []):
+        cfg = with_mcp(cfg)
+        print("plan needs MCP: the Claude implementer loads MCP servers and skills")
     add_recalled_learnings(repo, worktree_plan, info["tags"])
     add_memory_decisions(repo, worktree_plan, info["tags"])
     # Same repo and parsed model keys that review.py saves tips under

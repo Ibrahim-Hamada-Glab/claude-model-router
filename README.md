@@ -161,7 +161,8 @@ Default routes:
 
 - **Lean headless sessions**: reviewers and the tips call get only `Read,Grep,Glob` with no MCP servers or skills
   (`--tools`, `--strict-mcp-config`, `--disable-slash-commands`); the Claude implementer keeps its default tools but
-  loads no MCP servers or skills. This cuts about 35k re-sent tokens per turn. Plans that need an MCP tool cannot use it.
+  loads no MCP servers or skills. This cuts about 35k re-sent tokens per turn. A plan whose Effort block has
+  `- Needs: mcp` runs its Claude implementer with MCP servers and skills.
 - **Build gate** (free): the plan's build command runs first. A failed build is a fix round (`BUILD_FAIL`) and no
   review tokens are spent.
 - **Test gate** (free): after the build passes, the plan's `- Test:` command (else the repo's remembered one) runs the

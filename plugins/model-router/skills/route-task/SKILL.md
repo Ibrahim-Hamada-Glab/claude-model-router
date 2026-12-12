@@ -8,7 +8,7 @@ description: Use when the user says "route TASK", "run TASK", "pipeline TASK", "
 Scripts: `R="${CLAUDE_PLUGIN_ROOT}/scripts"`. Config: `~/.claude/plugins/data/model-router/routing.json` (overrides the plugin defaults key by key).
 
 1. Find `<repo>/.plans/<task-slug>.md`. It must have a `## Effort` block (written by this plugin's `handoff-plan` skill):
-   `- Size: S|M|L|XL`, `- Risk: low|medium|high`, `- Files: N`, `- Work: boilerplate|feature|refactor|bugfix`, `- Tags: a,b`, `- Build: <command>`, `- Test: <command, optional>`, `- Reason: ...`.
+   `- Size: S|M|L|XL`, `- Risk: low|medium|high`, `- Files: N`, `- Work: boilerplate|feature|refactor|bugfix`, `- Tags: a,b`, `- Build: <command>`, `- Test: <command, optional>`, `- Needs: mcp` (optional: the Claude implementer then loads MCP servers and skills), `- Reason: ...`.
    If missing, fill it from the plan using the rubric below, show it to the user, and wait for approval.
 2. Pick the mode (never ask: plan approval or "run" means pipeline, "route" means manual):
    - **Pipeline (hands-off; default for "run <task>" and for approving a plan written by `handoff-plan`)**: start it right away, no extra confirmation:
