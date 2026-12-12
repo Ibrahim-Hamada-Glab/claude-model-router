@@ -15,7 +15,7 @@ Scripts: `R="${CLAUDE_PLUGIN_ROOT}/scripts"`. Config: `~/.claude/plugins/data/mo
      `python "$R/pipeline.py" "<plan>" --base <plan's Base ref> [--dial <mode>]`.
      Where a Terminal panel tool (`run_in_terminal`) is available, start it in a new Terminal tab opened at the repo folder
      (full absolute path) and link that tab, so the user watches the live `[implementer]` progress. Then start
-     `python "$R/route.py" wait <task>` in the background (it polls a status file every 15 s and calls no model, so it
+     `python "$R/route.py" wait <task> --repo <repo>` in the background (it polls a status file every 15 s and calls no model, so it
      spends no tokens); when it returns, read the tab (`read_terminal`) and relay the verdict. Otherwise run the
      pipeline itself in the background.
      It runs pre-flight checks first (`route.py doctor`: claude signed in and usable, base ref, free worktree/branch;

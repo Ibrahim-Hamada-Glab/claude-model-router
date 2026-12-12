@@ -32,7 +32,8 @@ _DATA_PATCH = mock.patch.object(route, "DATA", Path(_DATA_DIR.name))
 
 
 def setUpModule():
-    # Run-status files and other DATA writes from pipeline.main tests stay out of the real data folder
+    # Run-status and baseline files from tests stay out of the real data folder (CONFIG and SCORES are
+    # fixed at import and not redirected by this)
     _DATA_PATCH.start()
 
 
@@ -2997,6 +2998,8 @@ class TokenSavingsTests(unittest.TestCase):
 
 
 class RunStatusTests(unittest.TestCase):
+    SINCE = route.datetime(2026, 12, 12, 10, 0, 0)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -3004,38 +3007,96 @@ class RunStatusTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def running(self, started="2026-12-12T10:01:00", pid=None):
+        route.write_run_status("r--t", status=route.RUNNING, pid=pid or os.getpid(), started=started)
+
     def test_write_merges_fields(self):
-        route.write_run_status("t", status=route.RUNNING, pid=1)
-        route.write_run_status("t", status="PASS", result="ok")
-        self.assertEqual({"status": "PASS", "pid": 1, "result": "ok"}, route.read_run_status("t"))
+        route.write_run_status("r--t", status=route.RUNNING, pid=1)
+        route.write_run_status("r--t", status="PASS", result="ok")
+        self.assertEqual({"status": "PASS", "pid": 1, "result": "ok"}, route.read_run_status("r--t"))
+
+    def test_key_includes_the_repo(self):
+        self.assertNotEqual(route.run_key("app-a", "t"), route.run_key("app-b", "t"))
 
     def test_own_process_is_alive(self):
         self.assertTrue(route.pid_alive(os.getpid()))
 
     def test_wait_returns_once_the_run_ends(self):
-        route.write_run_status("t", status=route.RUNNING, pid=os.getpid())
+        self.running()
         sleeps = []
 
         def finish(_):
             sleeps.append(1)
-            route.write_run_status("t", status="PASS", result="branch ai/t")
+            route.write_run_status("r--t", status="PASS", result="branch ai/t")
 
-        self.assertEqual("PASS", route.wait_for_run("t", sleep=finish)["status"])
+        self.assertEqual("PASS", route.wait_for_run("r--t", self.SINCE, sleep=finish)["status"])
         self.assertEqual(1, len(sleeps))
 
+    def test_wait_ignores_an_earlier_runs_verdict(self):
+        route.write_run_status("r--t", status="STOPPED", pid=1, started="2026-12-12T09:00:00")
+
+        def new_run(_):
+            route.write_run_status("r--t", status="PASS", pid=2, started="2026-12-12T10:02:00")
+
+        self.assertEqual("PASS", route.wait_for_run("r--t", self.SINCE, sleep=new_run)["status"])
+
+    def test_wait_waits_for_the_file_to_appear(self):
+        def appear(_):
+            route.write_run_status("r--t", status="FAIL", pid=2, started="2026-12-12T10:02:00")
+
+        self.assertEqual("FAIL", route.wait_for_run("r--t", self.SINCE, sleep=appear)["status"])
+
+    def test_wait_gives_up_when_no_run_starts(self):
+        ticks = iter(range(0, 10_000, 100))
+        with self.assertRaises(SystemExit):
+            route.wait_for_run("r--t", self.SINCE, start_timeout=250, sleep=lambda _: None, clock=lambda: next(ticks))
+
     def test_wait_marks_a_dead_running_process_crashed(self):
-        route.write_run_status("t", status=route.RUNNING, pid=999999)
+        self.running(pid=999999)
         with mock.patch.object(route, "pid_alive", return_value=False):
-            status = route.wait_for_run("t", sleep=lambda _: self.fail("must not wait"))
+            status = route.wait_for_run("r--t", self.SINCE, sleep=lambda _: self.fail("must not wait"))
         self.assertEqual("crashed", status["status"])
 
-    def test_wait_without_a_run_exits(self):
+    def test_verdict_written_just_before_exit_is_not_overwritten(self):
+        self.running()
+        real_read = route.read_run_status
+        reads = []
+
+        def read(key):
+            reads.append(key)
+            if len(reads) == 2:  # the pipeline wrote its verdict between the first read and the pid check
+                route.write_run_status(key, status="PASS")
+            return real_read(key)
+
+        with mock.patch.object(route, "pid_alive", return_value=False), \
+                mock.patch.object(route, "read_run_status", side_effect=read):
+            self.assertEqual("PASS", route.wait_for_run("r--t", self.SINCE, sleep=lambda _: None)["status"])
+
+    def test_wait_times_out_on_a_run_that_never_ends(self):
+        self.running()
+        ticks = iter(range(0, 10_000, 100))
         with self.assertRaises(SystemExit):
-            route.wait_for_run("missing", sleep=lambda _: None)
+            route.wait_for_run("r--t", self.SINCE, timeout=250, sleep=lambda _: None, clock=lambda: next(ticks))
+
+    def test_read_retries_while_the_file_is_locked(self):
+        self.running()
+        real = Path.read_text
+        calls = []
+
+        def locked_once(path, *a, **k):
+            calls.append(1)
+            if len(calls) == 1:
+                raise PermissionError("in use")
+            return real(path, *a, **k)
+
+        with mock.patch.object(Path, "read_text", locked_once), mock.patch.object(route.time, "sleep"):
+            self.assertEqual(route.RUNNING, route.read_run_status("r--t")["status"])
 
     def run_main(self, outcome):
-        argv = ["pipeline.py", str(Path(self.tmp.name) / "t.md"), "--base", "master"]
+        plan = Path(self.tmp.name) / "repo" / ".plans" / "t.md"
+        argv = ["pipeline.py", str(plan), "--base", "master"]
         with mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(pipeline, "run_key_for_plan", return_value="repo--t"), \
                 mock.patch.object(pipeline, "load_config", return_value={"notify": {"enabled": False}}), \
                 mock.patch.object(pipeline, "notify"), \
                 mock.patch.object(pipeline, "run", side_effect=outcome):
@@ -3043,7 +3104,7 @@ class RunStatusTests(unittest.TestCase):
                 pipeline.main()
             except SystemExit:
                 pass
-        return route.read_run_status("t")
+        return route.read_run_status("repo--t")
 
     def test_pipeline_records_its_verdict(self):
         status = self.run_main(lambda args, cfg: ("PASS", "branch ai/t, 0 fix rounds"))

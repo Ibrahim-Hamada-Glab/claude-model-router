@@ -24,13 +24,19 @@ import subprocess
 import sys
 import time
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 DATA = Path.home() / ".claude" / "plugins" / "data" / "model-router"
 CONFIG = DATA / "routing.json"
 SCORES = DATA / "scores.jsonl"
 WAIT_POLL_SECONDS = 15
+WAIT_START_SECONDS = 600          # how long wait gives a just-launched pipeline to write its first status
+WAIT_START_SLACK_SECONDS = 120    # a run started this long before wait was launched still counts as new
+WAIT_TIMEOUT_SECONDS = 6 * 3600   # longer than any pipeline run (implementer timeout x fix rounds)
+WAIT_OK_STATUSES = ("PASS", "DRY_RUN")
+STATUS_FILE_RETRIES = 5
+STATUS_FILE_RETRY_SECONDS = 0.2
 RUNNING = "running"
 DASHBOARD = DATA / "dashboard.html"
 DEFAULT_CONFIG = Path(__file__).resolve().parent.parent / "routing.json"
@@ -932,26 +938,47 @@ def cmd_container(args, cfg):
 
 # ---------- run status (route.py wait) ----------
 
-def run_status_path(task):
-    """<data>/runs/<task>.json; DATA is read at call time so tests can redirect it."""
-    return DATA / "runs" / f"{task}.json"
+def run_key(repo, task):
+    """Status file name: main repo folder + task, so equal plan names in two repos do not share a file."""
+    return f"{repo}--{task}"
 
 
-def read_run_status(task):
+def run_key_for_plan(plan):
+    plan = Path(plan).resolve()
+    return run_key(repo_name(plan) or plan.parent.parent.name, plan.stem)
+
+
+def run_status_path(key):
+    """<data>/runs/<key>.json; DATA is read at call time so tests can redirect it."""
+    return DATA / "runs" / f"{key}.json"
+
+
+def retry_on_lock(action):
+    """Windows refuses to read or replace a file another process has open; that lasts milliseconds, so retry."""
+    for _ in range(STATUS_FILE_RETRIES - 1):
+        try:
+            return action()
+        except PermissionError:
+            time.sleep(STATUS_FILE_RETRY_SECONDS)
+    return action()
+
+
+def read_run_status(key):
+    path = run_status_path(key)
     try:
-        return json.loads(run_status_path(task).read_text(encoding="utf-8"))
+        return json.loads(retry_on_lock(lambda: path.read_text(encoding="utf-8")))
     except FileNotFoundError:
         return None
 
 
-def write_run_status(run_name, **fields):
+def write_run_status(key, **fields):
     """Merge fields into the run's status; written to a temp file and replaced, so a reader never sees half."""
-    path = run_status_path(run_name)
-    status = {**(read_run_status(run_name) or {}), **fields}
+    path = run_status_path(key)
+    status = {**(read_run_status(key) or {}), **fields}
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(status, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    retry_on_lock(lambda: os.replace(tmp, path))
 
 
 def pid_alive(pid):
@@ -977,24 +1004,48 @@ def pid_alive(pid):
     return True
 
 
-def wait_for_run(task, poll=WAIT_POLL_SECONDS, sleep=time.sleep):
-    """Block until the task's pipeline run ends and return its final status. Calls no model while waiting."""
+def started_since(status, since):
+    try:
+        return datetime.fromisoformat(status["started"]) >= since
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def wait_for_run(key, since, timeout=WAIT_TIMEOUT_SECONDS, start_timeout=WAIT_START_SECONDS,
+                 poll=WAIT_POLL_SECONDS, sleep=time.sleep, clock=time.monotonic):
+    """Block until a run of key started at or after since ends, and return its final status.
+    A status file from an earlier run is ignored, so a rerun never returns the old verdict. Calls no model."""
+    begin = clock()
     while True:
-        status = read_run_status(task)
-        if status is None:
-            sys.exit(f"no pipeline run recorded for {task} (looked in {run_status_path(task).parent})")
-        if status.get("status") != RUNNING:
+        status = read_run_status(key)
+        if not status or not started_since(status, since):
+            if clock() - begin > start_timeout:
+                sys.exit(f"no run of {key} started within {start_timeout // 60} minutes")
+        elif status.get("status") != RUNNING:
             return status
-        if not pid_alive(status["pid"]):
-            write_run_status(task, status="crashed", result="the pipeline process ended without a verdict",
+        elif not pid_alive(status["pid"]):
+            # The run may have written its verdict and exited between the read above and this check
+            latest = read_run_status(key)
+            if latest and latest.get("status") != RUNNING:
+                return latest
+            write_run_status(key, status="crashed", result="the pipeline process ended without a verdict",
                              ended=datetime.now().isoformat(timespec="seconds"))
-            return read_run_status(task)
+            return read_run_status(key)
+        elif clock() - begin > timeout:
+            sys.exit(f"{key} still running after {timeout // 3600} hours; stopped waiting (pid {status['pid']})")
         sleep(poll)
 
 
 def cmd_wait(args, cfg):
-    status = wait_for_run(args.task)
+    folder = Path(args.repo or ".").resolve()
+    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, cwd=folder)
+    repo = Path(top.stdout.strip()) if top.returncode == 0 and top.stdout.strip() else folder
+    key = run_key(repo_name(repo / "x") or repo.name, args.task)
+    since = datetime.now() - timedelta(seconds=WAIT_START_SLACK_SECONDS)
+    status = wait_for_run(key, since)
     print(f"{args.task}: {status['status']}: {status.get('result') or '-'}")
+    if status["status"] not in WAIT_OK_STATUSES:
+        sys.exit(1)
 
 
 def cmd_agy_login(args, cfg):
@@ -1042,6 +1093,7 @@ def main():
     sub.add_parser("agy-login")
     wait = sub.add_parser("wait", help="block until a pipeline run ends (no tokens used while waiting)")
     wait.add_argument("task")
+    wait.add_argument("--repo", help="repository of the plan (default: current folder)")
     args = parser.parse_args()
     handlers = {"route": cmd_route, "record": cmd_record, "stats": cmd_stats, "dashboard": cmd_dashboard,
                 "doctor": cmd_doctor, "commands": cmd_commands, "container": cmd_container,

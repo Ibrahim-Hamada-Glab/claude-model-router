@@ -91,7 +91,7 @@ In a Claude Code session inside a git repo:
 | `fix them` / `escalate` | Another fix round, or re-route one size up |
 | `router stats` | Scores, time, tokens, planner calibration and estimated Claude tokens saved in the terminal |
 | `router dashboard` | Quick local HTML report (includes Claude savings & dial) |
-| `route.py wait TASK` | Blocks until a pipeline run ends and prints its verdict; no tokens used while waiting (route-task starts it in the background so Claude reports back) |
+| `route.py wait TASK [--repo PATH]` | Blocks until a pipeline run started from now on ends and prints its verdict; no tokens used while waiting (route-task starts it in the background so Claude reports back) |
 | `router dial [mode]` | Show or persist the quality/cost dial (`quality`, `balanced`, `save`, or `0.0`-`1.0`) |
 
 `<task>` is the plan's file name without `.md` (e.g. `.plans/trips-excel-export.md` -> `run trips-excel-export`).
