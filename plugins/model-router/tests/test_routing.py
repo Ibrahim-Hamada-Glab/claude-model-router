@@ -1486,6 +1486,36 @@ class LandTests(unittest.TestCase):
         self.assertEqual({"p": "1.3.0", "q": "2.5.0"}, versions)
         self.assertEqual("p 1.3.0, q 2.5.0: land t", self.git("log", "-1", "--format=%s", cwd=self.work))
 
+    def test_rerun_after_stop_does_not_fail_on_empty_bump(self):
+        self.feature()
+        self.assertEqual({"p": "1.3.0"}, land.bump_version(self.work, "master", False, "t"))
+        head = self.git("rev-parse", "HEAD", cwd=self.work)
+        self.assertEqual({"p": "1.3.0"}, land.bump_version(self.work, "master", False, "t"))
+        self.assertEqual(head, self.git("rev-parse", "HEAD", cwd=self.work))
+
+    def test_branch_deleted_when_worktree_folder_cannot_be_removed(self):
+        self.feature()
+        real_run = land.subprocess.run
+
+        def remove_unregisters_but_fails(argv, **kwargs):
+            if argv[:3] == ["git", "worktree", "remove"]:
+                real_run(["git", "worktree", "remove", argv[3]], **kwargs)
+                self.work.mkdir()
+                return subprocess.CompletedProcess(argv, 1, "", "error: failed to delete: Permission denied")
+            return real_run(argv, **kwargs)
+        with mock.patch.object(land.subprocess, "run", side_effect=remove_unregisters_but_fails):
+            self.land("--no-install")
+        self.assertEqual("", self.git("branch", "--list", "ai/t"))
+
+    def test_saved_patch_ignores_diff_color_config(self):
+        self.git("config", "color.diff", "always")
+        tests = self.work / "tests"
+        tests.mkdir()
+        (tests / "test_a.py").write_text("x = 1\n", encoding="utf-8")
+        patch = land.save_test_patch(self.main, self.work, ["tests/test_a.py"], "t")
+        self.assertNotIn(b"\x1b[", patch.read_bytes())
+        self.git("apply", str(patch), cwd=self.work)
+
 
 def argparse_namespace(extra):
     import argparse

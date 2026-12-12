@@ -58,7 +58,7 @@ def save_test_patch(main_repo, worktree, paths, task):
     """Save the leftover test changes as a patch and discard them (repos.json commitTests: false).
     The patch is read as bytes with --binary so binary files and CRLF line endings survive `git apply`."""
     git(["add", "--", *paths], worktree)
-    patch = subprocess.run(["git", "diff", "--cached", "--binary", "--", *paths], cwd=worktree,
+    patch = subprocess.run(["git", "diff", "--cached", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "--", *paths], cwd=worktree,
                            capture_output=True, check=True).stdout
     target = main_repo / ".plans" / "test-patches" / f"{task}.patch"
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -69,8 +69,8 @@ def save_test_patch(main_repo, worktree, paths, task):
 
 def discard(worktree, paths):
     """Undo the staged test changes only: tracked files go back to HEAD, new files are removed."""
-    tracked = [p for p in paths if subprocess.run(["git", "cat-file", "-e", f"HEAD:{p}"], cwd=worktree,
-                                                  capture_output=True).returncode == 0]
+    in_head = set(git(["ls-tree", "-r", "--name-only", "HEAD", "--", *paths], worktree).splitlines())
+    tracked = [p for p in paths if p in in_head]
     new = [p for p in paths if p not in tracked]
     if tracked:
         git(["restore", "--source=HEAD", "--staged", "--worktree", "--", *tracked], worktree)
@@ -120,7 +120,9 @@ def bump_version(worktree, target, patch, task):
         versions[name] = new_version
     if versions:
         git(["add", "--", *(f"plugins/{n}/{PLUGIN_JSON}" for n in versions)], worktree)
-        git(["commit", "-m", f"{describe(versions)}: land {task}"], worktree)
+        # A re-run after a stop (e.g. target checked out elsewhere) finds the bump already committed
+        if subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=worktree).returncode != 0:
+            git(["commit", "-m", f"{describe(versions)}: land {task}"], worktree)
     return versions
 
 
@@ -169,12 +171,21 @@ def install(main_repo, plugins):
         stage(f"{' '.join(argv[1:])}: {lines[-1] if lines else result.returncode}")
 
 
+def is_worktree(main_repo, folder):
+    listed = (line[len("worktree "):] for line in git(["worktree", "list", "--porcelain"], main_repo).splitlines()
+              if line.startswith("worktree "))
+    return any(Path(path).resolve() == Path(folder).resolve() for path in listed)
+
+
 def cleanup(main_repo, worktree, branch, target):
     removed = subprocess.run(["git", "worktree", "remove", str(worktree)], cwd=main_repo, capture_output=True,
                              text=True, encoding="utf-8")
     if removed.returncode != 0:
-        stage(f"worktree kept at {worktree}: {removed.stderr.strip()}")
-        return
+        if is_worktree(main_repo, worktree):
+            stage(f"worktree kept at {worktree}: {removed.stderr.strip()}")
+            return
+        # git let go of the worktree but could not delete the folder (e.g. a process still has it open)
+        stage(f"worktree removed; folder left at {worktree}: {removed.stderr.strip()}")
     # `branch -d` checks against the main repo's HEAD, which may not be the target: check against the target
     if subprocess.run(["git", "merge-base", "--is-ancestor", branch, target], cwd=main_repo).returncode != 0:
         stage(f"branch {branch} kept: not merged into {target}")
