@@ -1074,7 +1074,7 @@ class FindingFixTests(unittest.TestCase):
         with mock.patch.object(self.rc, "LOCK_WAIT_SECONDS", 0), mock.patch("sys.stderr", new_callable=io.StringIO):
             self.rc.remember("a", "build", "make")
         self.assertFalse(self.rc.REPOS.exists())
-        self.rc.unlock(fd)
+        self.rc.unlock(fd, lock)
         self.rc.remember("a", "build", "make")
         self.assertEqual("make", self.rc.remembered("a")["build"])
 
@@ -1522,6 +1522,228 @@ def argparse_namespace(extra):
     parser = argparse.ArgumentParser()
     land.add_arguments(parser)
     return parser.parse_args(["t", *extra])
+
+
+class BaselineTests(unittest.TestCase):
+    FAILING = 'python -c "import sys; sys.exit(1)"'
+    BAD_FILE = 'python -c "import os, sys; sys.exit(1 if os.path.exists(\'bad.txt\') else 0)"'
+    CFG = {"gates": {"testTimeoutSeconds": 60}}
+
+    def git(self, *args):
+        subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True, text=True)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q", "-b", "master")
+        self.git("config", "user.email", "t@example.com")
+        self.git("config", "user.name", "t")
+        (self.repo / "a.txt").write_text("a", encoding="utf-8")
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "base")
+        self.git("checkout", "-q", "-b", "change")
+        (self.repo / "bad.txt").write_text("b", encoding="utf-8")
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "change")
+        self.plan = self.root / "task.md"
+        self.plan.write_text("# t", encoding="utf-8")
+        patcher = mock.patch.object(route, "DATA", self.root / "data")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def build_gate(self, command, round_number=review.MAX_FIX_ROUNDS):
+        info = {"build": command, "model": "m"}
+        with mock.patch.object(review, "record_score", return_value="scored") as score, \
+                mock.patch.object(review.repo_commands, "remember"), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            result = review.build_gate(self.plan, info, self.repo, "master", round_number, self.CFG, "repo")
+        return result, score
+
+    def worktrees(self):
+        out = subprocess.run(["git", "worktree", "list"], cwd=self.repo, capture_output=True, text=True).stdout
+        return out.strip().splitlines()
+
+    def test_change_and_base_fail_is_baseline_fail_unscored_with_both_outputs(self):
+        result, score = self.build_gate(self.FAILING)
+        self.assertEqual("BASELINE_FAIL", result["verdict"])
+        self.assertEqual("build", result["reviewer"])
+        score.assert_not_called()
+        report = self.plan.with_name("task.review.md").read_text(encoding="utf-8")
+        self.assertIn("Already failing on the base commit", report)
+        self.assertIn("Base output:", report)
+        self.assertIn("Output with the change:", report)
+
+    def test_base_passes_change_fails_is_build_fail(self):
+        result, score = self.build_gate(self.BAD_FILE, 0)
+        self.assertEqual("BUILD_FAIL", result["verdict"])
+        score.assert_not_called()
+
+    def test_second_check_uses_cache_and_runs_nothing_on_base(self):
+        real = review.run_build
+        with mock.patch.object(review, "run_build", side_effect=real) as run_build:
+            first = review.baseline_passes(self.BAD_FILE, self.repo, "master", 60)
+            second = review.baseline_passes(self.BAD_FILE, self.repo, "master", 60)
+        self.assertIs(first[0], True)
+        self.assertIs(second[0], True)
+        self.assertEqual(1, run_build.call_count)
+        self.assertTrue((route.DATA / "baseline.json").is_file())
+
+    def test_base_failure_is_never_cached(self):
+        real = review.run_build
+        with mock.patch.object(review, "run_build", side_effect=real) as run_build:
+            first = review.baseline_passes(self.FAILING, self.repo, "master", 60)
+            second = review.baseline_passes(self.FAILING, self.repo, "master", 60)
+        self.assertIs(first[0], False)
+        self.assertIs(second[0], False)
+        self.assertEqual(2, run_build.call_count)
+        self.assertFalse((route.DATA / "baseline.json").exists())
+
+    def test_dependency_folder_inside_another_ignored_folder_is_found(self):
+        (self.repo / ".gitignore").write_text("build/\n", encoding="utf-8")
+        self.git("add", ".gitignore")
+        self.git("commit", "-q", "-m", "ignore")
+        (self.repo / "build" / "web" / "node_modules").mkdir(parents=True)
+        (self.repo / "build" / "web" / "node_modules" / "x.js").write_text("x", encoding="utf-8")
+        self.assertEqual(["build/web/node_modules/"], review.local_setup(self.repo))
+
+    def test_non_ascii_dependency_path_is_found(self):
+        (self.repo / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
+        self.git("add", ".gitignore")
+        self.git("commit", "-q", "-m", "ignore")
+        (self.repo / "café" / "node_modules").mkdir(parents=True)
+        (self.repo / "café" / "node_modules" / "x.js").write_text("x", encoding="utf-8")
+        self.assertEqual(["café/node_modules/"], review.local_setup(self.repo))
+
+    def test_search_stops_at_depth_limit_and_skips_git(self):
+        (self.repo / ".gitignore").write_text("build/\n", encoding="utf-8")
+        self.git("add", ".gitignore")
+        self.git("commit", "-q", "-m", "ignore")
+        deep = self.repo / "build" / "a" / "b" / "c" / "d" / "node_modules"
+        deep.mkdir(parents=True)
+        (deep / "x.js").write_text("x", encoding="utf-8")
+        (self.repo / "build" / ".git" / "node_modules").mkdir(parents=True)
+        self.assertEqual([], review.local_setup(self.repo))
+
+    def test_ignored_env_file_counts_as_local_setup(self):
+        (self.repo / ".gitignore").write_text(".env\n.env.*\n", encoding="utf-8")
+        self.git("add", ".gitignore")
+        self.git("commit", "-q", "-m", "ignore")
+        (self.repo / "api").mkdir()
+        (self.repo / "api" / ".env.local").write_text("K=v", encoding="utf-8")
+        self.assertEqual(["api/.env.local"], review.local_setup(self.repo))
+
+    def test_base_failing_differently_keeps_the_fix_round(self):
+        command = 'python -c "import os, sys; print(\'new\' if os.path.exists(\'bad.txt\') else \'old\'); sys.exit(1)"'
+        result, score = self.build_gate(command, 0)
+        self.assertEqual("BUILD_FAIL", result["verdict"])
+
+    def test_dotnet_failure_in_two_checkouts_compares_equal(self):
+        def build(root, elapsed):
+            return (f"{root}\\src\\Api\\Program.cs(12,5): error CS1002: ; expected [{root}\\src\\Api\\Api.csproj]\n"
+                    f"Build FAILED.\n    1 Error(s)\nTime Elapsed {elapsed}\n  Total time: 1.2345 Seconds\n")
+        change = review.comparable(build(r"C:\work\repo", "00:00:03.27"), Path(r"C:/work/repo"))
+        base = review.comparable(build(r"c:\data\baseline\tmpab12", "00:00:05.91"), Path(r"C:\data\baseline\tmpab12"))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(review.same_failure(change, base, "build"))
+
+    def test_root_is_masked_as_given_and_resolved(self):
+        given = Path(r"C:/links/work")
+        with mock.patch.object(Path, "resolve", return_value=Path(r"D:/real/work")):
+            out = review.comparable("C:\\links\\work\\a.cs(1): error\nD:/real/work/b.cs(2): error", given)
+        self.assertEqual("<root>/a.cs(1): error\n<root>/b.cs(2): error", out)
+
+    def test_cut_short_first_line_is_dropped(self):
+        output = "x" * (review.BUILD_OUTPUT_CHARS - 6) + "\nerror"
+        self.assertEqual("error", review.comparable(output, self.repo))
+
+    def test_same_failure_ignores_durations(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(review.same_failure("Ran 3 tests in 1.20s\nFAILED", "Ran 3 tests in 0.98s\nFAILED", "tests"))
+            self.assertFalse(review.same_failure("FAILED (failures=2)", "FAILED (failures=1)", "tests"))
+
+    def test_failed_cache_write_warns_and_keeps_the_answer(self):
+        with mock.patch.object(review.os, "replace", side_effect=PermissionError("in use")), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            passed, _ = review.baseline_passes(self.BAD_FILE, self.repo, "master", 60)
+        self.assertIs(passed, True)
+        self.assertIn("baseline answer not cached", err.getvalue())
+        self.assertEqual([], [p.name for p in route.DATA.glob(".baseline-*")])
+
+    def test_base_failure_is_unknown_when_checkout_has_dependency_folders(self):
+        (self.repo / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
+        self.git("add", ".gitignore")
+        self.git("commit", "-q", "-m", "ignore")
+        (self.repo / "web" / "node_modules").mkdir(parents=True)
+        (self.repo / "web" / "node_modules" / "x.js").write_text("x", encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            passed, _ = review.baseline_passes(self.FAILING, self.repo, "master", 60)
+        self.assertIsNone(passed)
+        self.assertIn("web/node_modules/", err.getvalue())
+        result, score = self.build_gate(self.FAILING, 0)
+        self.assertEqual("BUILD_FAIL", result["verdict"])
+
+    def test_unknown_when_no_merge_base_and_not_cached(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            passed, _ = review.baseline_passes(self.FAILING, self.repo, "no-such-branch", 60)
+        self.assertIsNone(passed)
+        self.assertFalse((route.DATA / "baseline.json").exists())
+
+    def test_timeout_on_base_is_unknown_and_not_cached(self):
+        with mock.patch.object(review, "run_build", return_value=(False, "`x` timed out after 7s")), \
+                contextlib.redirect_stderr(io.StringIO()):
+            passed, _ = review.baseline_passes("x", self.repo, "master", 7)
+        self.assertIsNone(passed)
+        self.assertFalse((route.DATA / "baseline.json").exists())
+
+    def test_no_temp_worktree_is_left_behind(self):
+        review.baseline_passes(self.FAILING, self.repo, "master", 60)
+        self.assertEqual(1, len(self.worktrees()))
+        self.assertEqual([], list((route.DATA / "baseline").iterdir()))
+
+    def test_pipeline_baseline_fail_runs_no_fix_round_and_no_learning(self):
+        cfg = ContainerTests.CONTAINER_CFG
+        plan = self.root / "main" / ".plans" / "t.md"
+        plan.parent.mkdir(parents=True)
+        plan.write_text("# t\n\n## Effort\n- Size: M\n\n## Routing\n- Routed size: M\n- CLI: claude\n"
+                        "- Model: claude-sonnet-5-5\n", encoding="utf-8")
+        (self.root / "main-t").mkdir()
+        ok_claude = {"timeout": False, "returncode": 0, "stderr": "", "response": "done",
+                     "data": {}, "seconds": 5, "tokens": 100}
+
+        def fake_git(args, cwd):
+            if args[:2] == ["rev-parse", "--show-toplevel"]:
+                return str(self.root / "main")
+            if args[:2] == ["rev-list", "--count"]:
+                return "1"
+            return ""
+
+        args = mock.Mock(plan=str(plan), base="master", dry_run=False, target=None)
+        routed = {"size": "M", "target": cfg["routes"]["M"][1], "reasons": ["ok"]}
+        baseline = {"verdict": "BASELINE_FAIL", "bugs": 0, "files": 1, "lines": 5, "reviewer": "build",
+                    "first_confirmed": "build already fails on base: b"}
+        with mock.patch.object(pipeline, "git", side_effect=fake_git), \
+                mock.patch.object(pipeline, "doctor", return_value=([], [])), \
+                mock.patch.object(pipeline, "route_plan", return_value=routed), \
+                mock.patch.object(pipeline, "ensure_plans_excluded"), \
+                mock.patch.object(pipeline, "add_recalled_learnings"), \
+                mock.patch.object(pipeline, "add_memory_decisions"), \
+                mock.patch.object(pipeline.tips, "append_to_plan"), \
+                mock.patch.object(pipeline, "implementer_argv", return_value=["claude", "-p"]), \
+                mock.patch.object(pipeline, "run_implementer", return_value=ok_claude), \
+                mock.patch.object(pipeline, "record_score"), \
+                mock.patch.object(pipeline, "run_review", return_value=baseline), \
+                mock.patch.object(pipeline, "fix_round") as fix_round, \
+                mock.patch.object(pipeline, "record_learning") as learning, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            verdict, summary = pipeline.run(args, cfg)
+        self.assertEqual("BASELINE_FAIL", verdict)
+        self.assertIn("already fails build", summary)
+        self.assertIn("pipeline done: BASELINE_FAIL", out.getvalue())
+        fix_round.assert_not_called()
+        learning.assert_not_called()
 
 
 if __name__ == "__main__":
