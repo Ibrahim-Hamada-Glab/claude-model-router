@@ -1542,6 +1542,8 @@ class ReviewQualityTests(unittest.TestCase):
         self.assertEqual(2, review.serious_count(confirmed))
         self.assertEqual(0, review.serious_count("None."))
         self.assertEqual(0, review.serious_count("- a.py:1 bad, no severity"))
+        self.assertNotIn("high- or medium-severity", review.VERIFY_PROMPT)
+        self.assertIn("no confirmed high-severity finding", review.VERIFY_PROMPT)
 
     def test_score_false_never_records(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -102,7 +102,7 @@ One line each. Omit if empty.
 
 Last line, exactly: VERDICT: PASS; BUGS: <number of confirmed findings>
 or:                 VERDICT: FAIL; BUGS: <number of confirmed findings>
-PASS only when no checklist item is NOT MET and there is no confirmed high- or medium-severity finding.
+PASS only when no checklist item is NOT MET and there is no confirmed high-severity finding.
 """
 
 
