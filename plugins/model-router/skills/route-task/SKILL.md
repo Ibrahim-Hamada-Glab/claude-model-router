@@ -11,8 +11,11 @@ Scripts: `R="${CLAUDE_PLUGIN_ROOT}/scripts"`. Config: `~/.claude/plugins/data/mo
    `- Size: S|M|L|XL`, `- Risk: low|medium|high`, `- Files: N`, `- Work: boilerplate|feature|refactor|bugfix`, `- Tags: a,b`, `- Build: <command>`, `- Test: <command, optional>`, `- Reason: ...`.
    If missing, fill it from the plan using the rubric below, show it to the user, and wait for approval.
 2. Pick the mode (never ask: plan approval or "run" means pipeline, "route" means manual):
-   - **Pipeline (hands-off; default for "run <task>" and for approving a plan written by `handoff-plan`)**: start it right away, no extra confirmation, in the background:
+   - **Pipeline (hands-off; default for "run <task>" and for approving a plan written by `handoff-plan`)**: start it right away, no extra confirmation:
      `python "$R/pipeline.py" "<plan>" --base <plan's Base ref>`.
+     Where a Terminal panel tool (`run_in_terminal`) is available, start it in a new Terminal tab opened at the repo folder
+     (full absolute path) and link that tab, so the user watches the live `[implementer]` progress; read the tab
+     (`read_terminal`) for the verdict when it ends. Otherwise run it in the background.
      It runs pre-flight checks first (`route.py doctor`: claude signed in and usable, base ref, free worktree/branch;
      agy problems only warn), then routes, creates worktree `../<repo>-<task>` on branch `ai/<task>`, runs the model headless there
      (agy `--mode auto` / claude `--permission-mode auto`), appends confirmed past learnings (the bundled `scripts/learn.py recall`) and matching Claude memory decisions (project/feedback memories sharing a word with the repo name or tags, not already cited in the plan, max 1500 chars) to the worktree plan, records time + tokens, then runs the independent review, scores it and adds a learning record. If the review fails, the pipeline runs up to 2 fix rounds itself (round 1 by the same model, round 2 escalated one size up unless the target was forced or is already XL), re-reviewing after each, before reporting.

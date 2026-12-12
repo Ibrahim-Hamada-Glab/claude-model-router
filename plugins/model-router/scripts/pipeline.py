@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from collections import deque
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -50,6 +51,8 @@ QUOTA_MARKERS = ("quota", "rate limit", "rate_limit", "resource_exhausted", "usa
 STEP_DETAIL_KEYS = ("CommandLine", "command", "TargetFile", "AbsolutePath", "FilePath", "file_path", "path", "Query",
                     "pattern")
 STEP_DETAIL_LIMIT = 120
+# Once the output is an event stream, only this many last lines are kept (tool results make the stream large)
+STREAM_TAIL_LINES = 200
 # agy exits 0 and reports a blocked tool only in the model's reply; the phrase is agy's own error text
 HOOK_DENIAL_MARKERS = ("denied by pre-tool hook",)
 
@@ -216,6 +219,7 @@ def claude_tool_lines(event):
 
 def read_output(stdout_lines):
     """Parse the CLI output: agy or Claude stream-json (one event per line, prints tool steps live) or one JSON object."""
+    # Kept whole until a line parses as an event: a pretty-printed single JSON object needs every line for the fallback
     lines, data = [], {}
     for line in stdout_lines:
         lines.append(line)
@@ -225,6 +229,8 @@ def read_output(stdout_lines):
             continue
         if not isinstance(event, dict):
             continue
+        if not isinstance(lines, deque):
+            lines = deque(lines, maxlen=STREAM_TAIL_LINES)
         if event.get("event") == "step_update":
             progress = step_line(event.get("step_update") or {})
             if progress:
