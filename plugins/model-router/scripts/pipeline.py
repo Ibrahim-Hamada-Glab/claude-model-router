@@ -47,7 +47,8 @@ AUTH_MARKERS = ("oauth", "not logged in", "login required", "please log in", "pl
 QUOTA_MARKERS = ("quota", "rate limit", "rate_limit", "resource_exhausted", "usage limit", "limit reached",
                  "too many requests", "overloaded")
 # Tool parameters worth showing in a live progress line, first match wins
-STEP_DETAIL_KEYS = ("CommandLine", "TargetFile", "AbsolutePath", "FilePath", "file_path", "path", "Query")
+STEP_DETAIL_KEYS = ("CommandLine", "command", "TargetFile", "AbsolutePath", "FilePath", "file_path", "path", "Query",
+                    "pattern")
 STEP_DETAIL_LIMIT = 120
 # agy exits 0 and reports a blocked tool only in the model's reply; the phrase is agy's own error text
 HOOK_DENIAL_MARKERS = ("denied by pre-tool hook",)
@@ -194,15 +195,27 @@ def step_line(step):
     """One progress line for a finished agy tool step, or None for other steps."""
     if step.get("state") != "DONE" or step.get("step_type") != "tool":
         return None
-    params = (step.get("tool_info") or {}).get("parameters") or {}
-    detail = next((str(params[key]) for key in STEP_DETAIL_KEYS if params.get(key)), "")
     seconds = step.get("duration_seconds")
     took = f" ({seconds:.0f}s)" if isinstance(seconds, (int, float)) else ""
-    return f"  [implementer] {step.get('tool_name') or 'tool'} {detail[:STEP_DETAIL_LIMIT]}{took}".rstrip()
+    return progress_line(step.get("tool_name"), (step.get("tool_info") or {}).get("parameters"), took)
+
+
+def progress_line(tool, params, suffix=""):
+    """One '[implementer]' line naming the tool and its most telling parameter."""
+    params = params if isinstance(params, dict) else {}
+    detail = next((str(params[key]) for key in STEP_DETAIL_KEYS if params.get(key)), "")
+    return f"  [implementer] {tool or 'tool'} {detail[:STEP_DETAIL_LIMIT]}{suffix}".rstrip()
+
+
+def claude_tool_lines(event):
+    """Progress lines for the tool calls in one Claude stream-json assistant message."""
+    content = (event.get("message") or {}).get("content") or []
+    return [progress_line(item.get("name"), item.get("input"))
+            for item in content if isinstance(item, dict) and item.get("type") == "tool_use"]
 
 
 def read_output(stdout_lines):
-    """Parse the CLI output: stream-json (one event per line, prints tool steps live) or a single JSON object."""
+    """Parse the CLI output: agy or Claude stream-json (one event per line, prints tool steps live) or one JSON object."""
     lines, data = [], {}
     for line in stdout_lines:
         lines.append(line)
@@ -218,6 +231,11 @@ def read_output(stdout_lines):
                 print(progress, flush=True)
         elif event.get("event") == "result":
             data = event.get("result") or {}
+        elif event.get("type") == "assistant":
+            for progress in claude_tool_lines(event):
+                print(progress, flush=True)
+        elif event.get("type") == "result":
+            data = event
     stdout = "".join(lines)
     if not data:
         try:
@@ -453,7 +471,8 @@ def fix_round(cfg, worktree, worktree_plan, target, round_number, base):
 
 def main():
     # Progress lines carry paths and commands from the model; a piped Windows console must not fail on them
-    sys.stdout.reconfigure(errors="replace")
+    # line_buffering: progress reaches a redirected output file (background runs) as it happens
+    sys.stdout.reconfigure(errors="replace", line_buffering=True)
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("plan")
     parser.add_argument("--base", required=True, help="branch/commit the work starts from (the plan's Base)")
