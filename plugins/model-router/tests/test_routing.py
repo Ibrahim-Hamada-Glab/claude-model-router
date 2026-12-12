@@ -2778,11 +2778,11 @@ class TokenSavingsTests(unittest.TestCase):
                              review.first_pass("p", Path("."), Path("plan.md"), info, cfg))
         self.assertEqual("sonnet", run.call_args.args[2])
 
-    def run_review_tokens(self, first, verifier_result):
+    def run_review_tokens(self, first, verifier_result, earlier="", score=True, plan_out=None):
         with tempfile.TemporaryDirectory() as tmp:
             plan = Path(tmp) / "t.md"
-            plan.write_text("# t\n\n## Effort\n- Size: S\n\n## Routing\n- Routed size: S\n- CLI: claude\n- Model: m\n",
-                            encoding="utf-8")
+            plan.write_text("# t\n\n## Effort\n- Size: S\n\n## Routing\n- Routed size: S\n- CLI: claude\n- Model: m\n"
+                            + earlier, encoding="utf-8")
             with mock.patch.object(review, "git", return_value="x"), \
                     mock.patch.object(review, "load_config", return_value=self.REVIEWERS), \
                     mock.patch.object(review, "diff_size", return_value=(1, 1)), \
@@ -2790,8 +2790,10 @@ class TokenSavingsTests(unittest.TestCase):
                     mock.patch.object(review, "run_claude", return_value=verifier_result) as verifier, \
                     mock.patch.object(review, "record_score", return_value="scored") as record, \
                     contextlib.redirect_stdout(io.StringIO()) as out:
-                review.run_review(plan, "master", 0)
-        return record.call_args.args[-1], verifier, out.getvalue()
+                review.run_review(plan, "master", 0, score=score)
+            if plan_out is not None:
+                plan_out.append(plan.read_text(encoding="utf-8"))
+        return record.call_args.args[-1] if record.called else None, verifier, out.getvalue()
 
     def test_review_tokens_sum_first_pass_and_verifier(self):
         verified = "## Checklist\nok\n## Confirmed\nNone.\n\nVERDICT: PASS; BUGS: 0"
@@ -2813,6 +2815,20 @@ class TokenSavingsTests(unittest.TestCase):
         verified = "## Checklist\nok\n## Confirmed\nNone.\n\nVERDICT: PASS; BUGS: 0"
         stats, _, _ = self.run_review_tokens(("## Findings\n1. High a.py:1 x\n", "agy / m", None), (verified, 4))
         self.assertEqual(4, stats["review_tokens"])
+
+    def test_review_tokens_add_up_across_rounds(self):
+        verified = "## Checklist\nok\n## Confirmed\nNone.\n\nVERDICT: PASS; BUGS: 0"
+        stats, _, _ = self.run_review_tokens(("## Findings\n1. High a.py:1 x\n", "claude / sonnet", 10), (verified, 5),
+                                             earlier="- Review tokens: 20\n")
+        self.assertEqual(35, stats["review_tokens"])
+
+    def test_unscored_review_keeps_its_tokens_in_the_plan(self):
+        verified = "## Checklist\nok\n## Confirmed\nNone.\n\nVERDICT: PASS; BUGS: 0"
+        plans = []
+        stats, _, _ = self.run_review_tokens(("## Findings\n1. High a.py:1 x\n", "claude / sonnet", 10), (verified, 5),
+                                             earlier="- Review tokens: 20\n", score=False, plan_out=plans)
+        self.assertIsNone(stats)
+        self.assertIn("- Review tokens: 35", plans[0])
 
     def test_savings_include_review_tokens_and_net(self):
         records = [{"cli": "claude", "size": "M", "tokens": 1000, "result": "pass", "review_tokens": 50},

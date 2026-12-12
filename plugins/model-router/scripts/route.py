@@ -93,6 +93,7 @@ def plan_info(text):
         "cli": field(routing, "CLI"),
         "duration_s": number(field(routing, "Duration")),
         "tokens": number(field(routing, "Tokens")),
+        "review_tokens": number(field(routing, "Review tokens")),
         "route_kind": field_line(routing, "Route kind"),
         "routed_at": field_line(routing, "Routed at"),
         "build": build_command(text, effort),
@@ -331,7 +332,7 @@ def route_plan(plan, cfg, escalate=False, forced=None, dial=None):
                               "Why": "; ".join(reasons), "Command": f"`{command}`",
                               "Route kind": "+".join(kinds) or "primary",
                               "Routed at": datetime.now().isoformat(timespec="seconds"),
-                              "Duration": "-", "Tokens": "-"})
+                              "Duration": "-", "Tokens": "-", "Review tokens": "-"})
     return {"size": size, "target": target, "reasons": reasons, "command": command}
 
 

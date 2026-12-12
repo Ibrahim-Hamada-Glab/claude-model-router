@@ -544,6 +544,11 @@ def run_review(plan, base, round_number, score=True):
         f"<details><summary>First-pass review ({reviewer})</summary>\n\n{review}\n\n</details>\n",
         encoding="utf-8", newline="")
     total_tokens = sum_tokens(review_tokens, verifier_tokens)
+    # Running total over every review of this routing (failed and unscored rounds too), kept in the plan's
+    # Routing section, so the scored record counts all of them
+    run_tokens = sum_tokens(info["review_tokens"], total_tokens)
+    if run_tokens is not None and info["model"]:
+        route.set_routing_fields(plan, {"Review tokens": run_tokens})
     print(f"{scope}\nReviewer: {reviewer}; verifier: {verifier_label}\n"
           f"review tokens (claude): {total_tokens if total_tokens is not None else 'n/a'}\n\n{verified}\n\nreport: {report_path}")
 
@@ -555,7 +560,7 @@ def run_review(plan, base, round_number, score=True):
     stats = {"reviewer": reviewer,
              "first_pass_findings": 0 if "No issues found" in findings else len(FINDING_RE.findall(findings)),
              "rejected": len(ITEM_RE.findall(section(verified, "## Rejected") or "")),
-             "scope_violations": scope_violations, "review_tokens": total_tokens,
+             "scope_violations": scope_violations, "review_tokens": run_tokens,
              "checklist_not_met": (section(verified, "## Checklist") or "").upper().count("NOT MET")}
     if not score:
         print("re-review after bug-fix round; not scored")
