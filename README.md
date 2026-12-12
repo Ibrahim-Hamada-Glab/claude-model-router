@@ -161,6 +161,7 @@ Default routes:
 - **Verifier**: a headless Claude tries to disprove each finding against the real code; only confirmed findings count.
 - **Tips**: confirmed findings are distilled (Haiku) into 1-3 general one-line tips that later runs of that model in
   that repo receive at the end of their plan.
+- **Bug-fix round**: a PASS with confirmed High/Medium bugs gets one automatic fix round by the same model, then a full re-review that is not scored again (the first PASS is the score).
 - **Score** = `1 - 0.25 x fix rounds - 0.1 x confirmed bugs` (fail = 0), recorded on PASS or after the last fix round.
 - **Not scored**: setup failures (sign-in expired, quota, permission denials, CLI missing). The pipeline resets the
   worktree and retries once on the fallback target, so a broken environment never lowers a model's score.

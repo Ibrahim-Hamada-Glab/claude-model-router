@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from collections import deque
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -47,8 +48,11 @@ AUTH_MARKERS = ("oauth", "not logged in", "login required", "please log in", "pl
 QUOTA_MARKERS = ("quota", "rate limit", "rate_limit", "resource_exhausted", "usage limit", "limit reached",
                  "too many requests", "overloaded")
 # Tool parameters worth showing in a live progress line, first match wins
-STEP_DETAIL_KEYS = ("CommandLine", "TargetFile", "AbsolutePath", "FilePath", "file_path", "path", "Query")
+STEP_DETAIL_KEYS = ("CommandLine", "command", "TargetFile", "AbsolutePath", "FilePath", "file_path", "path", "Query",
+                    "pattern")
 STEP_DETAIL_LIMIT = 120
+# Once the output is an event stream, only this many last lines are kept (tool results make the stream large)
+STREAM_TAIL_LINES = 200
 # agy exits 0 and reports a blocked tool only in the model's reply; the phrase is agy's own error text
 HOOK_DENIAL_MARKERS = ("denied by pre-tool hook",)
 
@@ -194,15 +198,28 @@ def step_line(step):
     """One progress line for a finished agy tool step, or None for other steps."""
     if step.get("state") != "DONE" or step.get("step_type") != "tool":
         return None
-    params = (step.get("tool_info") or {}).get("parameters") or {}
-    detail = next((str(params[key]) for key in STEP_DETAIL_KEYS if params.get(key)), "")
     seconds = step.get("duration_seconds")
     took = f" ({seconds:.0f}s)" if isinstance(seconds, (int, float)) else ""
-    return f"  [implementer] {step.get('tool_name') or 'tool'} {detail[:STEP_DETAIL_LIMIT]}{took}".rstrip()
+    return progress_line(step.get("tool_name"), (step.get("tool_info") or {}).get("parameters"), took)
+
+
+def progress_line(tool, params, suffix=""):
+    """One '[implementer]' line naming the tool and its most telling parameter."""
+    params = params if isinstance(params, dict) else {}
+    detail = next((str(params[key]) for key in STEP_DETAIL_KEYS if params.get(key)), "")
+    return f"  [implementer] {tool or 'tool'} {detail[:STEP_DETAIL_LIMIT]}{suffix}".rstrip()
+
+
+def claude_tool_lines(event):
+    """Progress lines for the tool calls in one Claude stream-json assistant message."""
+    content = (event.get("message") or {}).get("content") or []
+    return [progress_line(item.get("name"), item.get("input"))
+            for item in content if isinstance(item, dict) and item.get("type") == "tool_use"]
 
 
 def read_output(stdout_lines):
-    """Parse the CLI output: stream-json (one event per line, prints tool steps live) or a single JSON object."""
+    """Parse the CLI output: agy or Claude stream-json (one event per line, prints tool steps live) or one JSON object."""
+    # Kept whole until a line parses as an event: a pretty-printed single JSON object needs every line for the fallback
     lines, data = [], {}
     for line in stdout_lines:
         lines.append(line)
@@ -212,12 +229,19 @@ def read_output(stdout_lines):
             continue
         if not isinstance(event, dict):
             continue
+        if not isinstance(lines, deque):
+            lines = deque(lines, maxlen=STREAM_TAIL_LINES)
         if event.get("event") == "step_update":
             progress = step_line(event.get("step_update") or {})
             if progress:
                 print(progress, flush=True)
         elif event.get("event") == "result":
             data = event.get("result") or {}
+        elif event.get("type") == "assistant":
+            for progress in claude_tool_lines(event):
+                print(progress, flush=True)
+        elif event.get("type") == "result":
+            data = event
     stdout = "".join(lines)
     if not data:
         try:
@@ -397,8 +421,10 @@ def escalated_target(cfg, worktree_plan, current, forced):
     return route_plan(worktree_plan, cfg, escalate=True)["target"]
 
 
-def fix_round(cfg, worktree, worktree_plan, target, round_number, base):
+def fix_round(cfg, worktree, worktree_plan, target, round_number, base, kind="fail"):
     """One headless fix run by target, then a new review; None (after saying why) when the round cannot continue."""
+    label = "bug-fix round" if kind == "bugs" else "fix round"
+    prompt_key, container_key = ("bugFixPrompt", "containerBugFixPrompt") if kind == "bugs" else ("fixPrompt", "containerFixPrompt")
     task = worktree_plan.stem
     plan_rel = f".plans/{worktree_plan.name}"
     report = f".plans/{task}.review.md"
@@ -408,52 +434,53 @@ def fix_round(cfg, worktree, worktree_plan, target, round_number, base):
     if use_container:
         try_host_first = not container.host_auto_denied()
         if try_host_first:
-            prompt = cfg["pipeline"]["fixPrompt"].format(plan=plan_rel, report=report)
+            prompt = cfg["pipeline"][prompt_key].format(plan=plan_rel, report=report)
             argv = implementer_argv(cfg, target, prompt)
             if argv:
-                print(f"fix round {round_number}: " + " ".join(argv))
+                print(f"{label} {round_number}: " + " ".join(argv))
                 run = run_implementer(cfg, argv, worktree)
                 if not run["timeout"]:
                     commits = int(git(["rev-list", "--count", f"{head}..HEAD"], worktree).strip())
                     if setup_failure(run, commits) in container.AUTO_DENIAL_REASONS:
-                        print(f"fix round {round_number}: agy host --mode auto denied ({last_line(run)}); "
+                        print(f"{label} {round_number}: agy host --mode auto denied ({last_line(run)}); "
                               "remembering and retrying in container")
                         container.remember_host_auto_denied()
                         reset_worktree(worktree, head)
                         run = None
         if run is None:
-            c_prompt = cfg["pipeline"]["containerFixPrompt"].format(plan=plan_rel, report=report)
-            commit_msg = f"{task}: fix round {round_number} by agy/{target['model']} (container)"
+            c_prompt = cfg["pipeline"][container_key].format(plan=plan_rel, report=report)
+            commit_msg = f"{task}: {label} {round_number} by agy/{target['model']} (container)"
             run, unavailable = run_agy_container(cfg, target, worktree, task, round_number,
-                                                 c_prompt, f"fix round {round_number}", commit_msg)
+                                                 c_prompt, f"{label} {round_number}", commit_msg)
             if unavailable:
-                print(f"fix round {round_number} stopped: agy container unavailable ({unavailable})")
+                print(f"{label} {round_number} stopped: agy container unavailable ({unavailable})")
                 return None
     else:
-        prompt = cfg["pipeline"]["fixPrompt"].format(plan=plan_rel, report=report)
+        prompt = cfg["pipeline"][prompt_key].format(plan=plan_rel, report=report)
         argv = implementer_argv(cfg, target, prompt)
         if not argv:
-            print(f"fix round {round_number} stopped: {target['cli']} CLI not installed")
+            print(f"{label} {round_number} stopped: {target['cli']} CLI not installed")
             return None
-        print(f"fix round {round_number}: " + " ".join(argv))
+        print(f"{label} {round_number}: " + " ".join(argv))
         run = run_implementer(cfg, argv, worktree, claude_env() if target["cli"] == "claude" else None)
     if run["timeout"]:
-        print(f"fix round {round_number} timed out after {cfg['pipeline']['timeoutSeconds']}s")
+        print(f"{label} {round_number} timed out after {cfg['pipeline']['timeoutSeconds']}s")
         return None
     commits = int(git(["rev-list", "--count", f"{head}..HEAD"], worktree).strip())
     problem = setup_failure(run, commits)
     if problem:
-        print(f"fix round {round_number} stopped, setup failure: {problem} ({last_line(run)})")
+        print(f"{label} {round_number} stopped, setup failure: {problem} ({last_line(run)})")
         return None
     if run["returncode"] != 0 or commits == 0:
-        print(f"fix round {round_number} stopped: exit {run['returncode']}, {commits} new commits ({last_line(run)})")
+        print(f"{label} {round_number} stopped: exit {run['returncode']}, {commits} new commits ({last_line(run)})")
         return None
-    return run_review(worktree_plan, base, round_number)
+    return run_review(worktree_plan, base, round_number, **({"score": False} if kind == "bugs" else {}))
 
 
 def main():
     # Progress lines carry paths and commands from the model; a piped Windows console must not fail on them
-    sys.stdout.reconfigure(errors="replace")
+    # line_buffering: progress reaches a redirected output file (background runs) as it happens
+    sys.stdout.reconfigure(errors="replace", line_buffering=True)
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("plan")
     parser.add_argument("--base", required=True, help="branch/commit the work starts from (the plan's Base)")
@@ -606,6 +633,16 @@ def run(args, cfg):
             break
         review = result
         print(f"fix round {round_number} by {round_target['cli']}/{round_target['model']}: {review['verdict']}")
+    bug_fix = False
+    if review["verdict"] == "PASS" and review.get("serious_bugs", 0) > 0:
+        before = review["serious_bugs"]
+        fixed = fix_round(cfg, worktree, worktree_plan, target, round_number + 1, args.base, kind="bugs")
+        if fixed is None:
+            print("bug-fix round did not run to a review; the first review stands")
+        else:
+            bug_fix = True
+            review = fixed
+            print(f"bug-fix round: {before} -> {review.get('serious_bugs', 0)} Medium+ bugs")
     verdict = review["verdict"]
     if verdict == "BASELINE_FAIL":
         message = f"the base commit already fails {review['reviewer']}; fix the base, then re-run the review"
@@ -618,8 +655,8 @@ def run(args, cfg):
         f"{info['model']} passed independent review ({review['reviewer']}); "
         f"{review['files']} files, {review['lines']} lines" if verdict == "PASS" else "none",
         review["first_confirmed"] or "none", approach)
-    print(f"\npipeline done: {verdict} after {round_number} fix rounds. Work is on branch {branch} in {worktree}; merge it when you are happy.")
-    return verdict, f"branch {branch}, {round_number} fix rounds"
+    print(f"\npipeline done: {verdict} after {round_number} fix rounds{', bug-fix round' if bug_fix else ''}. Work is on branch {branch} in {worktree}; merge it when you are happy.")
+    return verdict, f"branch {branch}, {round_number} fix rounds" + (", bug-fix round" if bug_fix else "")
 
 
 if __name__ == "__main__":

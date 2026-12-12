@@ -1524,5 +1524,121 @@ def argparse_namespace(extra):
     return parser.parse_args(["t", *extra])
 
 
+class ReviewQualityTests(unittest.TestCase):
+    def test_planned_paths_reads_bold_bullets_under_files_heading(self):
+        plan = "# t\n\n## Files\n- **Create `a/b.py`**\n- **Modify `c.md`**: note\n\n## Steps\n- x.py\n"
+        self.assertEqual({"a/b.py", "c.md"}, review.planned_paths(plan))
+
+    def test_planned_paths_plain_bullets_and_files_bullet_form(self):
+        self.assertEqual({"a/b.py", "c.md"}, review.planned_paths("## Files\n- a/b.py\n- c.md\n\n## Steps\n"))
+        bullet = "- **Files**\n  - a/b.py\n  - c.md\n- **Steps**\n  - other.py\n"
+        self.assertEqual({"a/b.py", "c.md"}, review.planned_paths(bullet))
+
+    def test_planned_paths_none_for_empty_block(self):
+        self.assertIsNone(review.planned_paths("## Files\nnothing here\n\n## Steps\n- x.py\n"))
+
+    def test_serious_count(self):
+        confirmed = "- **High** a.py:1 bad\n- **Medium** b.py:2 bad\n- **Low** c.py:3 nit\n"
+        self.assertEqual(2, review.serious_count(confirmed))
+        self.assertEqual(0, review.serious_count("None."))
+        self.assertEqual(0, review.serious_count("- a.py:1 bad, no severity"))
+        self.assertNotIn("high- or medium-severity", review.VERIFY_PROMPT)
+        self.assertIn("no confirmed high-severity finding", review.VERIFY_PROMPT)
+
+    def test_score_false_never_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = Path(tmp) / "t.md"
+            plan.write_text("# t\n\n## Effort\n- Size: M\n\n## Routing\n- CLI: claude\n- Model: m\n", encoding="utf-8")
+            for verdict in ("PASS", "FAIL"):
+                verified = f"## Checklist\nok\n## Confirmed\nNone.\n\nVERDICT: {verdict}; BUGS: 0"
+                with mock.patch.object(review, "git", return_value="x"), \
+                        mock.patch.object(review, "load_config", return_value={"reviewers": {"claude": {"model": "m"}}}), \
+                        mock.patch.object(review, "diff_size", return_value=(1, 1)), \
+                        mock.patch.object(review, "first_pass", return_value=("r", "claude")), \
+                        mock.patch.object(review, "run_claude", return_value=verified), \
+                        mock.patch.object(review, "record_score") as record, \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    result = review.run_review(plan, "master", 3, score=False)
+                record.assert_not_called()
+                self.assertEqual(verdict, result["verdict"])
+
+    def test_score_false_never_records_on_gate_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = Path(tmp) / "t.md"
+            plan.write_text("# t\n\n## Effort\n- Size: M\n- Build: b\n- Test: t\n\n## Routing\n- CLI: claude\n- Model: m\n",
+                            encoding="utf-8")
+            with mock.patch.object(review, "git", return_value="x"), \
+                    mock.patch.object(review, "load_config", return_value={"gates": {"testTimeoutSeconds": 10}}), \
+                    mock.patch.object(review, "original_plan_info", return_value=None), \
+                    mock.patch.object(review, "diff_size", return_value=(1, 1)), \
+                    mock.patch.object(review, "baseline_passes", return_value=(True, "")), \
+                    mock.patch.object(review, "record_score") as record, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with mock.patch.object(review, "run_build", return_value=(False, "err")):
+                    res = review.run_review(plan, "master", 3, score=False)
+                self.assertEqual("BUILD_FAIL", res["verdict"])
+                with mock.patch.object(review, "run_build", side_effect=[(True, "ok"), (False, "err")]), \
+                        mock.patch.object(review.repo_commands, "remember"):
+                    res = review.run_review(plan, "master", 3, score=False)
+                self.assertEqual("TEST_FAIL", res["verdict"])
+            record.assert_not_called()
+
+
+class BugFixRoundTests(unittest.TestCase):
+    TARGET = {"cli": "claude", "model": "m"}
+    CFG = {**route.load_config(), "routes": {"M": [TARGET]}}
+
+    def run_pipeline(self, reviews, fixes):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = root / "repo" / ".plans" / "t.md"
+            plan.parent.mkdir(parents=True)
+            plan.write_text("# t\n\n## Effort\n- Size: M\n\n## Routing\n- Routed size: M\n- CLI: claude\n- Model: m\n",
+                            encoding="utf-8")
+            (root / "repo-t").mkdir()
+
+            def fake_git(args, cwd):
+                return str(root / "repo") if args[:2] == ["rev-parse", "--show-toplevel"] else "1" if args[0] == "rev-list" else ""
+
+            ok = {"timeout": False, "returncode": 0, "stderr": "", "response": "", "data": {}, "seconds": 1, "tokens": 1}
+            args = mock.Mock(plan=str(plan), base="master", dry_run=False, target=None)
+            routed = {"size": "M", "target": self.TARGET, "reasons": ["ok"]}
+            with mock.patch.object(pipeline, "git", side_effect=fake_git), \
+                    mock.patch.object(pipeline, "doctor", return_value=([], [])), \
+                    mock.patch.object(pipeline, "route_plan", return_value=routed), \
+                    mock.patch.object(pipeline, "ensure_plans_excluded"), \
+                    mock.patch.object(pipeline, "add_recalled_learnings"), \
+                    mock.patch.object(pipeline, "add_memory_decisions"), \
+                    mock.patch.object(pipeline.tips, "append_to_plan"), \
+                    mock.patch.object(pipeline, "implementer_argv", return_value=["claude"]), \
+                    mock.patch.object(pipeline, "run_implementer", return_value=ok), \
+                    mock.patch.object(pipeline, "run_review", side_effect=reviews), \
+                    mock.patch.object(pipeline, "fix_round", side_effect=fixes) as fix, \
+                    mock.patch.object(pipeline, "record_learning"), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                result = pipeline.run(args, self.CFG)
+            return result, fix
+
+    @staticmethod
+    def rev(verdict="PASS", serious=0):
+        return {"verdict": verdict, "bugs": serious, "files": 1, "lines": 1, "reviewer": "claude",
+                "serious_bugs": serious, "first_confirmed": ""}
+
+    def test_one_bug_fix_round_by_original_target(self):
+        (verdict, summary), fix = self.run_pipeline([self.rev(serious=2)], [self.rev(serious=0)])
+        self.assertEqual("PASS", verdict)
+        self.assertIn("bug-fix round", summary)
+        fix.assert_called_once()
+        self.assertIs(self.TARGET, fix.call_args.args[3])
+        self.assertEqual("bugs", fix.call_args.kwargs["kind"])
+
+    def test_no_bug_fix_round_without_serious_bugs_and_never_a_second(self):
+        (_, summary), fix = self.run_pipeline([self.rev(serious=0)], [])
+        fix.assert_not_called()
+        self.assertNotIn("bug-fix", summary)
+        _, fix = self.run_pipeline([self.rev(serious=1)], [self.rev(serious=1)])
+        fix.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

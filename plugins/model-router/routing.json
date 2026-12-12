@@ -9,7 +9,7 @@
   },
   "headless": {
     "agy":    ["agy", "--mode", "auto", "--model", "{model}", "--output-format", "stream-json", "-p", "{prompt}"],
-    "claude": ["claude", "-p", "--model", "{model}", "--permission-mode", "auto", "--output-format", "json", "{prompt}"]
+    "claude": ["claude", "-p", "--model", "{model}", "--permission-mode", "auto", "--output-format", "stream-json", "--verbose", "{prompt}"]
   },
   "notify": { "enabled": true },
   "gates": { "testTimeoutSeconds": 1800 },
@@ -27,6 +27,8 @@
     "prompt": "Implement {plan} exactly. Build before every commit. Commit your work on the current branch; do not push.",
     "fixPrompt": "The independent review of {plan} failed. Read {report}: fix the failing build or tests it shows, or every item under Confirmed and every NOT MET checklist item; change nothing else. Build before every commit. Commit your work on the current branch; do not push.",
     "containerPrompt": "Implement {plan} exactly. Build and run the tests before you finish. Do not run any git command; the pipeline commits your changes.",
+    "bugFixPrompt": "The independent review of {plan} passed but confirmed bugs. Read {report}: fix every High and Medium item under Confirmed; leave Low items and everything else unchanged. Build before every commit. Commit your work on the current branch; do not push.",
+    "containerBugFixPrompt": "The independent review of {plan} passed but confirmed bugs. Read {report}: fix every High and Medium item under Confirmed; leave Low items and everything else unchanged. Build and run the tests before you finish. Do not run any git command; the pipeline commits your changes.",
     "containerFixPrompt": "The independent review of {plan} failed. Read {report}: fix the failing build or tests it shows, or every item under Confirmed and every NOT MET checklist item; change nothing else. Build and run the tests before you finish. Do not run any git command; the pipeline commits your changes."
   },
   "reviewers": {
