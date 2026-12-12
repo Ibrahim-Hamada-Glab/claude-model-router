@@ -10,7 +10,7 @@
    high (`route_kind: exploring`) and stops exploring models proven weak; if every available model at the size has
    `>= minSamples` (3) scores and the best raw predicted mean is below `escalateBelow` (0.6), the task escalates one size up
    (trying any unscored model at that size first). Setting `"learner": {"enabled": false}` restores legacy fixed rules
-   (explore every 5th task with <3 scores, else highest `avg - cost_weight * cost` on size+work+tag -> size+work -> size,
+   (explore every 5th task, and every low-risk task of a size in `scoring.exploreLowRisk` (default S), with the least-tried model under 3 scores, else highest `avg - cost_weight * cost` on size+work+tag -> size+work -> size,
    keeping raw `avg` for escalation). `--target <cli>:<model>` (route.py route / pipeline.py) skips all of this:
    the run is scored with route kind `forced`, shown in stats, but never used to pick or skip a model; pipeline uses no fallback.
    The learner runs only with `learner.minScores` (30) or more scores; with fewer, the plain rules above apply.

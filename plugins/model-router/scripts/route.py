@@ -261,16 +261,20 @@ def available_targets(cfg, size, pools):
 
 
 def first_unscored(cfg, size, targets, records):
-    """First available model, in config order, with fewer than minSamples scores at this size."""
-    return next((t for t in targets
-                 if sum(1 for r in records if r["size"] == size and r["model"] == t["model"])
-                 < cfg["scoring"]["minSamples"]), None)
+    """Available model with the fewest scores at this size, below minSamples; config order breaks ties,
+    so a candidate nobody has tried comes before a route model with one or two scores."""
+    counts = [(sum(1 for r in records if r["size"] == size and r["model"] == t["model"]), i, t)
+              for i, t in enumerate(targets)]
+    unscored = [c for c in counts if c[0] < cfg["scoring"]["minSamples"]]
+    return min(unscored, key=lambda c: (c[0], c[1]))[2] if unscored else None
 
 
-def pick_unscored(cfg, size, targets, records):
-    """Every exploreEvery-th task of a size goes to an available model with fewer than minSamples scores."""
+def pick_unscored(cfg, size, targets, records, info=None):
+    """Every exploreEvery-th task of a size, and every low-risk task of a size in exploreLowRisk (cheap to get
+    wrong), goes to the least-tried available model with fewer than minSamples scores."""
+    low_risk = size in cfg["scoring"].get("exploreLowRisk", []) and (info or {}).get("risk", "low") == "low"
     routed = sum(1 for r in records if r["size"] == size)
-    if (routed + 1) % cfg["scoring"]["exploreEvery"]:
+    if not low_risk and (routed + 1) % cfg["scoring"]["exploreEvery"]:
         return None
     return first_unscored(cfg, size, targets, records)
 
@@ -398,7 +402,7 @@ def select_target(cfg, info, level, reasons, kinds, repo=None, dial=None):
             if pool:
                 reasons.append(f"{pool} {pools[pool]:.0f}% left")
             return size, winner
-        explore = pick_unscored(cfg, size, targets, records)
+        explore = pick_unscored(cfg, size, targets, records, info)
         if explore:
             reasons.append(f"exploring {explore['model']} (fewer than {cfg['scoring']['minSamples']} scores)")
             kinds.append("exploring")

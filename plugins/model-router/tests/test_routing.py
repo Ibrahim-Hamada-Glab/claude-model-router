@@ -81,11 +81,25 @@ class TargetSelectionTests(unittest.TestCase):
         self.assertEqual(("sonnet", 3), (target["model"], n))
         self.assertAlmostEqual(0.9, avg)
 
-    def test_every_fifth_task_explores_an_unscored_model(self):
+    def test_every_fifth_task_explores_the_least_tried_model(self):
         targets = route.available_targets(CFG, "M", {"Gemini": 80})
         records = [score("gemini", 0.9)] * 3 + [score("sonnet", 0.9)]
-        self.assertEqual("sonnet", route.pick_unscored(CFG, "M", targets, records)["model"])
+        # neon (candidate, 0 scores) before sonnet (route, 1 score)
+        self.assertEqual("neon", route.pick_unscored(CFG, "M", targets, records)["model"])
         self.assertIsNone(route.pick_unscored(CFG, "M", targets, records[:3]))
+
+    def test_least_tried_ties_keep_config_order(self):
+        targets = route.available_targets(CFG, "M", {"Gemini": 80})
+        self.assertEqual("gemini", route.first_unscored(CFG, "M", targets, [])["model"])
+        self.assertIsNone(route.first_unscored(CFG, "M", targets, [score(m, 0.9) for m in ("gemini", "sonnet", "neon")] * 3))
+
+    def test_low_risk_task_of_an_explore_size_always_explores(self):
+        cfg = {**CFG, "scoring": {**CFG["scoring"], "exploreLowRisk": ["M"]}}
+        targets = route.available_targets(cfg, "M", {"Gemini": 80})
+        records = [score("gemini", 0.9)] * 3
+        self.assertEqual("sonnet", route.pick_unscored(cfg, "M", targets, records, {"risk": "low"})["model"])
+        self.assertIsNone(route.pick_unscored(cfg, "M", targets, records, {"risk": "medium"}))
+        self.assertIsNone(route.pick_unscored(CFG, "M", targets, records, {"risk": "low"}))
 
     def test_weak_best_score_tries_an_unscored_model_before_escalating(self):
         records = [score("gemini", 0.3)] * 3
