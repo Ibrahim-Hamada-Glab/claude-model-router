@@ -871,7 +871,7 @@ class FixRoundTests(unittest.TestCase):
         self.plan.write_text("## Effort\n- Size: M\n- Risk: low\n- Work: feature\n- Tags: dotnet\n", encoding="utf-8")
         self.worktree_plan = Path(tmp.name) / "repo-task" / ".plans" / "task.md"
 
-    def run_main(self, reviews, fix_commits=(1, 1), forced=None, routed_size="M", escalate_to=OPUS):
+    def run_main(self, reviews, fix_commits=(1, 1), forced=None, routed_size="M", escalate_to=OPUS, dirty=False):
         """Run pipeline.main with mocks; returns (fix_round calls, run_review calls, route_plan calls)."""
         counts = iter(["1", *[str(c) for c in fix_commits]])
         review_iter = iter(reviews)
@@ -886,6 +886,8 @@ class FixRoundTests(unittest.TestCase):
                 Path(args[2]).mkdir(parents=True)
             if args[0] == "rev-list":
                 return next(counts)
+            if args[0] == "status":
+                return " M a.py" if dirty else ""
             return ""
 
         def fake_copy(src, dst):
@@ -972,6 +974,11 @@ class FixRoundTests(unittest.TestCase):
         fixes, reviews, _ = self.run_main([verdict("TEST_FAIL"), verdict("PASS")], fix_commits=(0,))
         self.assertEqual(1, len(fixes))
         self.assertEqual([0, 1], reviews)
+
+    def test_uncommitted_edits_after_a_gate_failure_stop_the_loop(self):
+        fixes, reviews, _ = self.run_main([verdict("TEST_FAIL"), verdict("PASS")], fix_commits=(0,), dirty=True)
+        self.assertEqual(1, len(fixes))
+        self.assertEqual([0], reviews)
 
 
 class NotifyTests(unittest.TestCase):
@@ -1339,6 +1346,13 @@ class FailingTestNamesTests(unittest.TestCase):
         change = "FAILED tests/test_a.py::test_new - assert 1\nFAILED tests/test_a.py::test_old\n=== 2 failed, 9 passed ==="
         base = "FAILED tests/test_a.py::test_old\n=== 1 failed, 10 passed ==="
         self.assertEqual(["tests/test_a.py::test_new"], review.new_failures(change, base))
+
+    def test_errored_or_aborted_runs_give_none(self):
+        pytest = "FAILED tests/test_a.py::test_old\nERROR tests/test_b.py::test_x\n=== 1 failed, 5 passed, 1 error ==="
+        self.assertIsNone(review.failing_tests(pytest))
+        dotnet = "  Ns.A [FAIL]\nThe active test run was aborted. Reason: Test host process crashed\nFailed!  - Failed:     1, Passed: 3,"
+        self.assertIsNone(review.failing_tests(dotnet))
+        self.assertEqual({"Ns.A"}, review.failing_tests("    0 Error(s)\n  Ns.A [FAIL]\nFailed!  - Failed:     1, Passed: 3,"))
 
     def test_unknown_names_or_a_short_count_give_none(self):
         self.assertIsNone(review.failing_tests("Build FAILED.\n1 error"))

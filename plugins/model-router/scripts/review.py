@@ -51,6 +51,10 @@ FAILED_TEST_RES = (
 )
 # Failure totals the runners print, to check that every failing test was named: dotnet "Failed:     3,", pytest "3 failed"
 FAILED_COUNT_RES = (re.compile(r"\bFailed:\s+(\d+),"), re.compile(r"\b(\d+) failed\b"))
+# Tests that errored or never ran are not in the failure names, so their names cannot settle the gate:
+# pytest "ERROR tests/x.py" and "1 error", dotnet "1 Error(s)" and an aborted test host
+TEST_ERROR_RE = re.compile(r"^ERROR \S|\b[1-9]\d* errors?\b|\b[1-9]\d* Error\(s\)|test run (was )?aborted",
+                           re.IGNORECASE | re.MULTILINE)
 # How deep to look for DEPENDENCY_DIRS inside another ignored folder; deeper or under .git is not searched
 DEPENDENCY_SEARCH_DEPTH = 3
 MAX_DIFF_CHARS = 200_000
@@ -398,7 +402,9 @@ def same_failure(output, base_output, kind):
 
 def failing_tests(output):
     """Names of the failing tests in a test run's output, or None when they cannot all be told (no name found, or the
-    runner's own failure total differs from the names found)."""
+    runner's own failure total differs from the names found, or some tests errored or did not run)."""
+    if TEST_ERROR_RE.search(output):
+        return None
     names = set()
     for line in output.splitlines():
         for pattern in FAILED_TEST_RES:

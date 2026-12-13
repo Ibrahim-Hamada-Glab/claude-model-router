@@ -512,7 +512,8 @@ def fix_round(cfg, worktree, worktree_plan, target, round_number, base, kind="fa
     if problem:
         print(f"{label} {round_number} stopped, setup failure: {problem} ({last_line(run)})")
         return None
-    if run["returncode"] == 0 and commits == 0 and gate_failure:
+    # Uncommitted edits would be what the gates test, while HEAD (what gets reviewed and merged) still fails
+    if run["returncode"] == 0 and commits == 0 and gate_failure and not git(["status", "--porcelain"], worktree).strip():
         # After a build/test gate failure the model may rightly find nothing to fix (the failures were already on the
         # base): check the gates again instead of stopping, so the review still runs
         print(f"{label} {round_number}: no new commits after a gate failure; checking the gates again")
