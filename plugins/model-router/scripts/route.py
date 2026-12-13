@@ -91,14 +91,30 @@ def number(value):
 FILES_HEADING_RE = re.compile(r"^#+\s*Files\b(.*?)(?=^#+\s|\Z)", re.M | re.S | re.I)
 FILES_BULLET_RE = re.compile(r"^\s*[-*]\s*\*\*Files\*\*(.*?)(?=^#+\s|^\s*[-*]\s*\*\*\w|\Z)", re.M | re.S | re.I)
 PATH_RE = re.compile(r"[\w.\-/\\]+\.[A-Za-z][\w]{0,7}\b")
+# A bare name (no folder) counts as a file only with one of these extensions, so code words in the plan's prose
+# ("chunk.FromUtc", "input.From", "cfg.get") are not taken for files
+FILE_EXTENSIONS = frozenset(
+    "cs csproj sln props targets razor cshtml ts tsx js jsx mjs cjs vue py pyi ipynb go rs java kt kts rb php swift "
+    "c h cpp hpp m sql json jsonc yml yaml toml ini xml config env md txt html htm css scss sass less sh bash ps1 psm1 "
+    "bat cmd proto graphql gradle lock dockerfile tf bicep".split())
 
 
 def planned_paths(plan_text):
+    """Paths in the plan's Files section: entries with a folder, or bare names with a FILE_EXTENSIONS extension."""
     m = FILES_HEADING_RE.search(plan_text) or FILES_BULLET_RE.search(plan_text)
     if not m:
         return None
     paths = {p.replace("\\", "/").strip("./").lower() for p in PATH_RE.findall(m.group(1))}
+    paths = {p for p in paths if "/" in p or p.rsplit(".", 1)[-1] in FILE_EXTENSIONS}
     return paths or None
+
+
+def planned_file_count(plan_text):
+    """Files the plan will touch, for the size check: the entries with a folder when there are any (bare names next to
+    them are usually references such as "same style as X.cs"), else the bare names."""
+    paths = planned_paths(plan_text) or set()
+    with_folder = {p for p in paths if "/" in p}
+    return len(with_folder or paths)
 
 
 def size_from_files(cfg, count):
@@ -119,7 +135,7 @@ def checked_level(cfg, info, plan_text, reasons):
     check = cfg.get("sizeCheck", {})
     if not check.get("enabled", True):
         return sizes.index(planned)
-    count = max(len(planned_paths(plan_text) or ()), int(info["files"] or 0))
+    count = max(planned_file_count(plan_text), int(info["files"] or 0))
     file_size = size_from_files(cfg, count)
     cap = check.get("maxSize", "L")
     if file_size and cap in sizes and sizes.index(file_size) > sizes.index(cap):

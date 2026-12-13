@@ -95,6 +95,16 @@ class SizeCheckTests(unittest.TestCase):
         self.assertEqual(2, self.level("S", 30)[0])
         self.assertEqual(3, self.level("XL", 30)[0])
 
+    def test_prose_code_words_and_references_are_not_counted(self):
+        text = ("## Files\n- `src/a/One.cs`\n  - query with `criteria with { From = chunk.FromUtc }`, `input.From`, "
+                "`ExportChunkPlanner.ToUtc`\n- `src/b/Two.cs` (same style as `OtherTests.cs`)\n\n## Effort\n- Size: S\n")
+        self.assertEqual({"src/a/one.cs", "src/b/two.cs", "othertests.cs"}, route.planned_paths(text))
+        self.assertEqual(2, route.planned_file_count(text))
+        self.assertEqual((0, []), (route.checked_level(CFG, route.plan_info(text), text, []), []))
+
+    def test_bare_names_count_when_no_path_has_a_folder(self):
+        self.assertEqual(3, route.planned_file_count("## Files\n- README.md\n- setup.py\n- cfg.yml\n- cfg.get\n"))
+
     def test_no_change_without_files_or_below_limit(self):
         self.assertEqual((1, []), self.level("M", 0))
         self.assertEqual((1, []), self.level("M", 3))
