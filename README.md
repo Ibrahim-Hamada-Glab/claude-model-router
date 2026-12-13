@@ -129,7 +129,9 @@ Only the task's worktree (`/work`) and the dedicated `model-router-agy-auth` vol
 
 1. **Size**: the plan's Effort size (S, M, L, XL). `Risk: high` bumps it one size.
 2. **Quota**: a size's models are its `routes` plus `candidates` whose `agy usage` pool has at least 25% left
-   (Claude Code has no pool). With none left, the last route is the fallback.
+   (Claude Code has no pool). A target marked `"standIn": true` is an `agy` model from the other pool: it is offered
+   only when none of the size's own pooled routes (not candidates) has quota, so a low pool switches agy family instead of leaving
+   agy. With none left, the last route is the fallback.
 3. **Contextual LinUCB learner** (default, `learner.enabled: true`): fits a time-decayed (60-day half-life),
    ridge-regularized linear model per implementer over historical non-forced scores using **size, work type, tag
    overlap, repo match, and file count**. Picks the model with the highest utility (`ucb - cost_weight * cost` where
@@ -151,11 +153,11 @@ Only the task's worktree (`/work`) and the dedicated `model-router-agy-auth` vol
 
 Default routes:
 
-| Size | First choice | Fallback |
-|---|---|---|
-| S, M | `agy` gemini-4-carbon-medium | `claude` claude-sonnet-5-5 |
-| L | `agy` claude-sonnet-5-5-high | `claude` claude-sonnet-5-5 |
-| XL | `agy` claude-opus-5-5-high | `claude` claude-opus-5-5 |
+| Size | First choice | Stand-in when its pool is low | Fallback |
+|---|---|---|---|
+| S, M | `agy` gemini-4-carbon-medium | `agy` claude-sonnet-5-5-medium | `claude` claude-sonnet-5-5 |
+| L | `agy` claude-sonnet-5-5-high | `agy` gemini-4-carbon-high | `claude` claude-sonnet-5-5 |
+| XL | `agy` claude-opus-5-5-high | `agy` gemini-4-neon-high | `claude` claude-opus-5-5 |
 
 ## Review and scoring
 
@@ -202,7 +204,7 @@ Default routes:
 
 | Key | Meaning |
 |---|---|
-| `routes.<size>` | Targets `{cli, model, pool?, cost?}`; highest utility wins, config order breaks ties |
+| `routes.<size>` | Targets `{cli, model, pool?, cost?, standIn?}`; highest utility wins, config order breaks ties; `standIn` targets only when the size's own pools are low |
 | `candidates.<size>` | Extra models to explore and then compete on utility |
 | `dial` | Quality-vs-cost dial (`mode`: `"balanced"`, `presets`: `quality`/`balanced`/`save`, `quotaWeight`, `defaultCostByCli`) |
 | `headless` / `clis` | Command templates for pipeline runs / interactive runs |

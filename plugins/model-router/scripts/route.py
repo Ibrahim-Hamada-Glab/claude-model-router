@@ -321,9 +321,15 @@ def routing_records(records):
 
 
 def available_targets(cfg, size, pools):
-    """Routes then candidates of a size, without duplicates, that have enough quota, in config order."""
+    """Routes then candidates of a size, without duplicates, that have enough quota, in config order. A target marked
+    "standIn" (an agy model from another quota pool) is offered only when none of the size's own pooled routes (not
+    candidates) has enough quota, so a low pool switches to the other agy family instead of leaving agy."""
     seen, targets = set(), []
-    for target in cfg["routes"][size] + cfg.get("candidates", {}).get(size, []):
+    configured = cfg["routes"][size] + cfg.get("candidates", {}).get(size, [])
+    own_pool_ok = any(t.get("pool") and not t.get("standIn") and pool_ok(t, pools, cfg) for t in cfg["routes"][size])
+    for target in configured:
+        if target.get("standIn") and own_pool_ok:
+            continue
         key = (target["cli"], target["model"])
         if key not in seen and pool_ok(target, pools, cfg):
             seen.add(key)

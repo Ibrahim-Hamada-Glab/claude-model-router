@@ -146,6 +146,22 @@ class TargetSelectionTests(unittest.TestCase):
         targets = route.available_targets(CFG, "M", {"Gemini": 10})
         self.assertEqual(["sonnet"], [t["model"] for t in targets])
 
+    def test_stand_in_from_another_pool_only_when_the_own_pool_is_low(self):
+        stand_in = {"cli": "agy", "model": "agy-claude", "pool": "Claude", "standIn": True}
+        cfg = {**CFG, "routes": {**CFG["routes"], "S": [CFG["routes"]["S"][0], stand_in, CFG["routes"]["S"][1]]}}
+        models = lambda pools: [t["model"] for t in route.available_targets(cfg, "S", pools)]
+        self.assertEqual(["gemini", "sonnet"], models({"Gemini": 80, "Claude": 80}))
+        self.assertEqual(["agy-claude", "sonnet"], models({"Gemini": 10, "Claude": 80}))
+        self.assertEqual(["sonnet"], models({"Gemini": 10, "Claude": 10}))
+        self.assertEqual(["sonnet"], models(None))
+
+    def test_a_candidate_in_another_pool_does_not_hide_the_stand_in(self):
+        stand_in = {"cli": "agy", "model": "agy-claude", "pool": "Claude", "standIn": True}
+        cfg = {**CFG, "routes": {**CFG["routes"], "M": [CFG["routes"]["M"][0], stand_in, CFG["routes"]["M"][1]]},
+               "candidates": {**CFG["candidates"], "M": [{"cli": "agy", "model": "claude-candidate", "pool": "Claude"}]}}
+        targets = route.available_targets(cfg, "M", {"Gemini": 10, "Claude": 80})
+        self.assertEqual(["agy-claude", "sonnet", "claude-candidate"], [t["model"] for t in targets])
+
     def test_candidates_join_routes_without_duplicates(self):
         targets = route.available_targets(CFG, "M", {"Gemini": 80})
         self.assertEqual(["gemini", "sonnet", "neon"], [t["model"] for t in targets])
