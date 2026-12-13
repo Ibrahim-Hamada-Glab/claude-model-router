@@ -958,6 +958,11 @@ class FixRoundTests(unittest.TestCase):
         self.assertEqual(1, len(fixes))
         self.assertEqual([0], reviews)
 
+    def test_fix_without_commit_after_a_gate_failure_checks_the_gates_again(self):
+        fixes, reviews, _ = self.run_main([verdict("TEST_FAIL"), verdict("PASS")], fix_commits=(0,))
+        self.assertEqual(1, len(fixes))
+        self.assertEqual([0, 1], reviews)
+
 
 class NotifyTests(unittest.TestCase):
     ON = {"notify": {"enabled": True}}
@@ -1304,8 +1309,60 @@ class PrTests(unittest.TestCase):
         self.assertIn("origin ai/t", out)
 
 
+class FailingTestNamesTests(unittest.TestCase):
+    XUNIT_BASE = ("[xUnit.net 00:00:04.11]     Ns.Tests.Monthly [FAIL]\n"
+                  "[xUnit.net 00:00:24.70]     Ns.Arch.Rule(ruleId: \"NET10\") [FAIL]\n"
+                  "[xUnit.net 00:00:24.71]     Ns.Arch.Rule(ruleId: \"NET11\") [FAIL]\n"
+                  "Failed!  - Failed:     1, Passed:   104, Skipped:     0, Total:   105\n"
+                  "Failed!  - Failed:     2, Passed:    35, Skipped:     0, Total:    37\n")
+    XUNIT_CHANGE = ("[xUnit.net 00:00:04.11]     Ns.Tests.Monthly [FAIL]\n"
+                    "  Failed Ns.Tests.Monthly [24 ms]\n"
+                    "Failed!  - Failed:     1, Passed:   105, Skipped:     0, Total:   106\n")
+
+    def test_names_from_xunit_and_vstest_lines_count_once(self):
+        self.assertEqual({"Ns.Tests.Monthly"}, review.failing_tests(self.XUNIT_CHANGE))
+
+    def test_fewer_failures_than_base_adds_none(self):
+        self.assertEqual([], review.new_failures(self.XUNIT_CHANGE, self.XUNIT_BASE))
+
+    def test_a_test_failing_only_with_the_change_is_new(self):
+        change = "FAILED tests/test_a.py::test_new - assert 1\nFAILED tests/test_a.py::test_old\n=== 2 failed, 9 passed ==="
+        base = "FAILED tests/test_a.py::test_old\n=== 1 failed, 10 passed ==="
+        self.assertEqual(["tests/test_a.py::test_new"], review.new_failures(change, base))
+
+    def test_unknown_names_or_a_short_count_give_none(self):
+        self.assertIsNone(review.failing_tests("Build FAILED.\n1 error"))
+        self.assertIsNone(review.failing_tests("  Ns.A [FAIL]\nFailed!  - Failed:     2, Passed: 1,"))
+        self.assertIsNone(review.new_failures(self.XUNIT_CHANGE, "error CS1002"))
+
+
 class TestGateTests(unittest.TestCase):
     CFG = {"gates": {"testTimeoutSeconds": 5}}
+
+    def test_base_failures_alone_pass_the_gate(self):
+        change = FailingTestNamesTests.XUNIT_CHANGE
+        with mock.patch.object(review, "run_build", return_value=(False, change)), \
+                mock.patch.object(review, "baseline_passes", return_value=(False, FailingTestNamesTests.XUNIT_BASE)), \
+                mock.patch.object(review.repo_commands, "get", return_value={"build": None, "test": None}), \
+                mock.patch.object(review, "record_score") as score, \
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+            result = review.test_gate(self.plan, {"test": "dotnet test", "model": "m"}, self.repo, "master", 0,
+                                      self.CFG, "repo")
+        self.assertIsNone(result)
+        score.assert_not_called()
+        self.assertIn("none is new", out.getvalue())
+
+    def test_a_new_failing_test_keeps_the_fix_round(self):
+        change = FailingTestNamesTests.XUNIT_CHANGE.replace("Ns.Tests.Monthly", "Ns.Tests.New")
+        with mock.patch.object(review, "run_build", return_value=(False, change)), \
+                mock.patch.object(review, "baseline_passes", return_value=(False, FailingTestNamesTests.XUNIT_BASE)), \
+                mock.patch.object(review.repo_commands, "get", return_value={"build": None, "test": None}), \
+                mock.patch.object(review, "diff_size", return_value=(1, 1)), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            result = review.test_gate(self.plan, {"test": "dotnet test", "model": "m"}, self.repo, "master", 0,
+                                      self.CFG, "repo")
+        self.assertEqual("TEST_FAIL", result["verdict"])
+        self.assertIn("Ns.Tests.New", err.getvalue())
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

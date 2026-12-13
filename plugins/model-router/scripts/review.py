@@ -41,6 +41,16 @@ FAILURE_TAIL_LINES = 20
 # Timings that differ between two runs of the same failure: "1.2s", "1.23 Seconds", "Time Elapsed 00:00:03.27"
 DURATION_RE = re.compile(r"\b\d+:\d{2}:\d{2}(\.\d+)?\b|\d+(\.\d+)?\s*(ms|s|sec|secs|seconds|m|min|minutes)\b",
                          re.IGNORECASE)
+# Failing test names, so the test gate blames a change only for tests that pass on the base:
+# xUnit "Name [FAIL]", vstest "Failed Name [12 ms]", pytest "FAILED path::name", Jest "✕ name (12 ms)"
+FAILED_TEST_RES = (
+    re.compile(r"^\s*(?:\[xUnit\.net [^\]]*\]\s*)?(\S.*?)\s+\[FAIL\]\s*$"),
+    re.compile(r"^\s*Failed (\S.*?) \[[^\]]*\]\s*$"),
+    re.compile(r"^FAILED (\S+)"),
+    re.compile(r"^\s*\u2715 (.+?)(?: \(\d+ ms\))?\s*$"),
+)
+# Failure totals the runners print, to check that every failing test was named: dotnet "Failed:     3,", pytest "3 failed"
+FAILED_COUNT_RES = (re.compile(r"\bFailed:\s+(\d+),"), re.compile(r"\b(\d+) failed\b"))
 # How deep to look for DEPENDENCY_DIRS inside another ignored folder; deeper or under .git is not searched
 DEPENDENCY_SEARCH_DEPTH = 3
 MAX_DIFF_CHARS = 200_000
@@ -246,14 +256,15 @@ def first_pass(prompt, repo, plan, info, cfg):
     return review, f"claude / {claude_model}", tokens
 
 
-def run_build(command, repo, timeout=BUILD_TIMEOUT_SECONDS):
-    """(passed, output tail). Runs a build or test command in the repo/worktree."""
+def run_build(command, repo, timeout=BUILD_TIMEOUT_SECONDS, full=False):
+    """(passed, output tail), or the whole output with full=True. Runs a build or test command in the repo/worktree."""
     try:
         result = subprocess.run(command, shell=True, capture_output=True, text=True, encoding="utf-8",
                                 errors="replace", timeout=timeout, cwd=repo)
     except subprocess.TimeoutExpired:
         return False, f"`{command}` timed out after {timeout}s"
-    return result.returncode == 0, (result.stdout + result.stderr)[-BUILD_OUTPUT_CHARS:]
+    output = result.stdout + result.stderr
+    return result.returncode == 0, output if full else output[-BUILD_OUTPUT_CHARS:]
 
 
 def git_quiet(args, cwd):
@@ -317,7 +328,7 @@ def save_baseline(key, passed):
             print(f"warning: cannot write {path}: {error}; baseline answer not cached", file=sys.stderr)
 
 
-def baseline_passes(command, repo, base, timeout):
+def baseline_passes(command, repo, base, timeout, full=False):
     """(passed, output): does `command` pass on the merge-base of base and HEAD? passed is None when that could not
     be told (no merge-base, worktree error, timeout, or a base failure where the checkout has dependency folders the
     fresh base worktree lacks). Only passes are cached, per repo, commit and command: a failure is never trusted later."""
@@ -338,7 +349,7 @@ def baseline_passes(command, repo, base, timeout):
         if git_quiet(["worktree", "add", "--detach", str(folder), sha], repo) is None:
             print("warning: could not create the baseline worktree; baseline check skipped", file=sys.stderr)
             return None, ""
-        passed, output = run_build(command, folder, timeout)
+        passed, output = run_build(command, folder, timeout, full=full)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
         git_quiet(["worktree", "prune"], repo)
@@ -383,6 +394,30 @@ def same_failure(output, base_output, kind):
         return True
     print(f"the base commit also fails {kind}, but differently; counted as this change's failure", file=sys.stderr)
     return False
+
+
+def failing_tests(output):
+    """Names of the failing tests in a test run's output, or None when they cannot all be told (no name found, or the
+    runner's own failure total differs from the names found)."""
+    names = set()
+    for line in output.splitlines():
+        for pattern in FAILED_TEST_RES:
+            match = pattern.match(line)
+            if match:
+                names.add(match.group(1).strip())
+                break
+    totals = [sum(int(n) for n in pattern.findall(output)) for pattern in FAILED_COUNT_RES if pattern.search(output)]
+    if not names or (totals and totals[0] != len(names)):
+        return None
+    return names
+
+
+def new_failures(output, base_output):
+    """Failing tests of the change that pass on the base (sorted), or None when either run's names cannot be told."""
+    names, base_names = failing_tests(output), failing_tests(base_output)
+    if names is None or base_names is None:
+        return None
+    return sorted(names - base_names)
 
 
 def baseline_failure(plan, info, repo, base, round_number, kind, command, output, base_output):
@@ -448,14 +483,24 @@ def test_gate(plan, info, repo, base, round_number, cfg, name, score=True):
     if not command:
         print("warning: no test command; test gate skipped", file=sys.stderr)
         return None
-    passed, output = run_build(command, repo, cfg["gates"]["testTimeoutSeconds"])
+    passed, full_output = run_build(command, repo, cfg["gates"]["testTimeoutSeconds"], full=True)
+    output = full_output[-BUILD_OUTPUT_CHARS:]
     print(f"tests ({command}): {'passed' if passed else 'FAILED'}")
     if passed:
         repo_commands.remember(name, "test", command)
         return None
-    base_passed, base_output = baseline_passes(command, repo, base, cfg["gates"]["testTimeoutSeconds"])
-    if base_passed is False and same_failure(comparable(output, repo), base_output, "tests"):
-        return baseline_failure(plan, info, repo, base, round_number, "test", command, output, base_output)
+    base_passed, base_full = baseline_passes(command, repo, base, cfg["gates"]["testTimeoutSeconds"], full=True)
+    base_output = base_full[-BUILD_OUTPUT_CHARS:]
+    if base_passed is False:
+        added = new_failures(comparable(full_output, repo), base_full)
+        if added == []:
+            print(f"tests: every failing test also fails on the base commit ({len(failing_tests(base_full))}); "
+                  "none is new, so the test gate passes")
+            return None
+        if added:
+            print(f"tests failing only with the change: {', '.join(added[:10])}", file=sys.stderr)
+        elif same_failure(comparable(output, repo), base_output, "tests"):
+            return baseline_failure(plan, info, repo, base, round_number, "test", command, output, base_output)
     files, lines = diff_size(base, repo)
     plan.with_name(plan.stem + ".review.md").write_text(
         f"# Review of {plan.name} (round {round_number})\n\nTests failed: `{command}`\n\n"

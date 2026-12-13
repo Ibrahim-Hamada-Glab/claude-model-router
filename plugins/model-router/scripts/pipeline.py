@@ -462,7 +462,7 @@ def escalated_target(cfg, worktree_plan, current, forced, dial=None):
     return route_plan(worktree_plan, cfg, escalate=True, dial=dial)["target"]
 
 
-def fix_round(cfg, worktree, worktree_plan, target, round_number, base, kind="fail"):
+def fix_round(cfg, worktree, worktree_plan, target, round_number, base, kind="fail", gate_failure=False):
     """One headless fix run by target, then a new review; None (after saying why) when the round cannot continue."""
     label = "bug-fix round" if kind == "bugs" else "fix round"
     prompt_key, container_key = ("bugFixPrompt", "containerBugFixPrompt") if kind == "bugs" else ("fixPrompt", "containerFixPrompt")
@@ -512,7 +512,11 @@ def fix_round(cfg, worktree, worktree_plan, target, round_number, base, kind="fa
     if problem:
         print(f"{label} {round_number} stopped, setup failure: {problem} ({last_line(run)})")
         return None
-    if run["returncode"] != 0 or commits == 0:
+    if run["returncode"] == 0 and commits == 0 and gate_failure:
+        # After a build/test gate failure the model may rightly find nothing to fix (the failures were already on the
+        # base): check the gates again instead of stopping, so the review still runs
+        print(f"{label} {round_number}: no new commits after a gate failure; checking the gates again")
+    elif run["returncode"] != 0 or commits == 0:
         print(f"{label} {round_number} stopped: exit {run['returncode']}, {commits} new commits ({last_line(run)})")
         return None
     review = run_review(worktree_plan, base, round_number, **({"score": False} if kind == "bugs" else {}))
@@ -697,7 +701,8 @@ def run(args, cfg):
         last_round = round_number == MAX_FIX_ROUNDS
         round_target = escalated_target(cfg, worktree_plan, target, forced, dial=dial) if last_round else target
         escalated = escalated or round_target != target
-        result = fix_round(cfg, worktree, worktree_plan, round_target, round_number, args.base)
+        result = fix_round(cfg, worktree, worktree_plan, round_target, round_number, args.base,
+                           gate_failure=review["verdict"] in ("BUILD_FAIL", "TEST_FAIL"))
         if result is None:
             print(f"fix rounds stopped, nothing more scored; worktree kept at {worktree}, fix it manually")
             break
