@@ -100,19 +100,19 @@ FILE_EXTENSIONS = frozenset(
 
 
 def planned_paths(plan_text):
-    """Paths in the plan's Files section: entries with a folder, or bare names with a FILE_EXTENSIONS extension."""
+    """Everything path-like in the plan's Files section (the review's scope check matches changed files against it)."""
     m = FILES_HEADING_RE.search(plan_text) or FILES_BULLET_RE.search(plan_text)
     if not m:
         return None
     paths = {p.replace("\\", "/").strip("./").lower() for p in PATH_RE.findall(m.group(1))}
-    paths = {p for p in paths if "/" in p or p.rsplit(".", 1)[-1] in FILE_EXTENSIONS}
     return paths or None
 
 
 def planned_file_count(plan_text):
-    """Files the plan will touch, for the size check: the entries with a folder when there are any (bare names next to
-    them are usually references such as "same style as X.cs"), else the bare names."""
-    paths = planned_paths(plan_text) or set()
+    """Files the plan will touch, for the size check. Code words in the prose ("chunk.FromUtc", "cfg.get") are left out:
+    a bare name counts only with a FILE_EXTENSIONS extension. Entries with a folder win when there are any (bare names
+    next to them are usually references such as "same style as X.cs")."""
+    paths = {p for p in planned_paths(plan_text) or () if "/" in p or p.rsplit(".", 1)[-1] in FILE_EXTENSIONS}
     with_folder = {p for p in paths if "/" in p}
     return len(with_folder or paths)
 

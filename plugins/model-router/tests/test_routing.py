@@ -98,9 +98,14 @@ class SizeCheckTests(unittest.TestCase):
     def test_prose_code_words_and_references_are_not_counted(self):
         text = ("## Files\n- `src/a/One.cs`\n  - query with `criteria with { From = chunk.FromUtc }`, `input.From`, "
                 "`ExportChunkPlanner.ToUtc`\n- `src/b/Two.cs` (same style as `OtherTests.cs`)\n\n## Effort\n- Size: S\n")
-        self.assertEqual({"src/a/one.cs", "src/b/two.cs", "othertests.cs"}, route.planned_paths(text))
         self.assertEqual(2, route.planned_file_count(text))
-        self.assertEqual((0, []), (route.checked_level(CFG, route.plan_info(text), text, []), []))
+        reasons = []
+        self.assertEqual(0, route.checked_level(CFG, route.plan_info(text), text, reasons))
+        self.assertEqual([], reasons)
+
+    def test_scope_paths_keep_bare_names_with_any_extension(self):
+        text = "## Files\n- `src/a/One.cs`\n- `MainWindow.xaml`\n- `Strings.resx`\n"
+        self.assertEqual({"src/a/one.cs", "mainwindow.xaml", "strings.resx"}, route.planned_paths(text))
 
     def test_bare_names_count_when_no_path_has_a_folder(self):
         self.assertEqual(3, route.planned_file_count("## Files\n- README.md\n- setup.py\n- cfg.yml\n- cfg.get\n"))
