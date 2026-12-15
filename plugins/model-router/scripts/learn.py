@@ -43,7 +43,7 @@ PRUNE_MIN_RECALLS = 3
 INDEX_LIMIT = 10  # titles of records not shown, listed after a recall
 INDEX_SUMMARY_CHARS = 50
 MAX_ANCHOR_FILES = 5
-STALE_PENALTY = 0.5  # rank factor for a record whose anchored files changed after it was written
+STALE_PENALTY = 0.5  # rank factor for a record whose anchored files no longer match the content it was written for
 EDIT_TOOLS = {"Edit", "Write", "NotebookEdit"}
 SCRATCH_MARKER = "/temp/claude/"  # session scratchpads live under %TEMP%/claude/<id>/
 ERROR_LOG = os.path.join(os.path.expanduser("~"), ".claude", "hooks", "state", "learn-errors.log")
@@ -57,7 +57,7 @@ STOP_REASON = (
     '--summary "<task, 1 line>" --approach "<what you did>" --outcome <success|partial|failure> '
     '--worked "<concrete thing that worked>" --failed "<concrete mistake/dead end, or none>" '
     "--confidence <0-1> [--tags a,b] [--supersedes <id of a recalled record this replaces>] "
-    '[--why "<why it worked or failed, so a later task can tell if it still applies>"] [--files <files it is about>]\n'
+    '[--why "<why it worked or failed, so a later task can tell if it still applies>"] [--files <file> <file> ...]\n'
     "Be concrete (file/pattern/command), each field <= 200 chars. If the task taught nothing reusable, "
     f'run: python "{SELF}" skip\n'
     "After add, ask me to confirm it: Confirm learning <id>? (yes/no)"
@@ -123,12 +123,48 @@ def live(records):
     return [r for r in records if r["id"] not in superseded]
 
 
-def is_stale(repo, r):
-    """True when a file the record is anchored to has a commit after the record was written."""
-    files = r.get("files")
-    if not files:
-        return False
-    return bool(git(repo, "log", "-1", "--format=%H", f"--since={r['ts']}", "--", *files))
+def git_text(repo, *args):
+    """git stdout decoded as UTF-8 (paths can be non-ASCII); raises CalledProcessError on failure."""
+    return subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", check=True).stdout
+
+
+def anchors_for(repo, files):
+    """Content hash of each named repo file as it is now, keyed by its repo-relative path. Hashing the content
+    (not the commit time) keeps a record fresh through its own later commit and squash or rebase merges.
+    Paths outside the repo or not on disk are skipped with a warning."""
+    root = os.path.abspath(git(repo, "rev-parse", "--show-toplevel"))
+    kept = []
+    for name in files:
+        full = os.path.abspath(os.path.join(root, name))
+        inside = os.path.normcase(full).startswith(os.path.normcase(root) + os.sep)
+        relative = os.path.relpath(full, root).replace(os.sep, "/") if inside else None
+        if not inside or not os.path.isfile(full):
+            print(f"warning: --files {name} is not a file in the repo; not anchored", file=sys.stderr)
+        elif relative not in kept:
+            kept.append(relative)
+    kept = kept[:MAX_ANCHOR_FILES]
+    if not kept:
+        return {}
+    return dict(zip(kept, git_text(root, "hash-object", "--", *kept).split()))
+
+
+def stale_ids(repo, records):
+    """Ids of records whose anchored files differ from (or are gone in) HEAD, from one git call.
+    A git failure skips the check instead of breaking recall."""
+    anchored = [r for r in records if r.get("anchors")]
+    if not anchored:
+        return set()
+    try:
+        tree = git_text(repo, "ls-tree", "-r", "-z", "--full-tree", "HEAD")
+    except (subprocess.CalledProcessError, OSError) as e:
+        print(f"warning: stale check skipped: {e}", file=sys.stderr)
+        return set()
+    current = {}
+    for entry in filter(None, tree.split("\0")):
+        meta, path = entry.split("\t", 1)
+        current[path] = meta.split()[2]
+    return {r["id"] for r in anchored if any(current.get(p) != h for p, h in r["anchors"].items())}
 
 
 def cmd_add(a):
@@ -152,7 +188,7 @@ def cmd_add(a):
         "supersedes_id": a.supersedes,
         "human_confirmed": False,
         "why": clip(a.why) or None,
-        "files": [f.strip() for f in (a.files or "").split(",") if f.strip()][:MAX_ANCHOR_FILES],
+        "anchors": anchors_for(a.repo, a.files or []),
     }
     with open(path, "a", encoding="utf-8", newline="\n") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -183,7 +219,7 @@ def cmd_recall(a):
     if a.type:
         records = [r for r in records if r["task_type"] == a.type]
     tags = {t.strip() for t in (a.tags or "").split(",") if t.strip()}
-    stale = {r["id"] for r in records if is_stale(a.repo, r)}
+    stale = stale_ids(a.repo, records)
 
     def rank(r):
         """Tag overlap first, so a task gets the records about it; then confidence, halved when stale."""
@@ -351,7 +387,7 @@ def main():
     add.add_argument("--tags")
     add.add_argument("--supersedes")
     add.add_argument("--why", help="why it worked or failed (<= 200 chars)")
-    add.add_argument("--files", help=f"comma list of repo files the record is about (first {MAX_ANCHOR_FILES} kept)")
+    add.add_argument("--files", nargs="+", help=f"repo files the record is about (first {MAX_ANCHOR_FILES} kept)")
     recall = sub.add_parser("recall")
     recall.add_argument("repo")
     recall.add_argument("--type", choices=TASK_TYPES)

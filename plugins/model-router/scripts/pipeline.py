@@ -177,7 +177,28 @@ def record_learning(repo, info, outcome, worked, failed, approach, learned=None,
     print(learn("add", str(repo), "--type", WORK_TO_TYPE.get(info["work"], "feature"),
                 "--summary", summary[:FIELD_LIMIT], "--approach", approach[:FIELD_LIMIT], "--outcome", outcome,
                 "--worked", worked[:FIELD_LIMIT], "--failed", failed[:FIELD_LIMIT], "--confidence", "0.6",
-                "--tags", tags, *(["--files", ",".join(files)] if files else [])))
+                "--tags", tags, *(["--files", *files] if files else [])))
+
+
+def most_changed_files(base, cwd):
+    """Files changed since base, most changed lines first (binary files count 0). NUL-separated output keeps
+    paths with spaces or commas whole; a rename counts under its new path."""
+    tokens = git(["diff", "-z", "--numstat", f"{base}...HEAD"], cwd).split("\0")
+    changed, i = [], 0
+    while i < len(tokens):
+        parts = tokens[i].split("\t")
+        if len(parts) != 3:
+            i += 1
+            continue
+        added, deleted, path = parts
+        if path:
+            i += 1
+        else:  # rename: the old and new paths follow as their own tokens
+            path = tokens[i + 2] if i + 2 < len(tokens) else ""
+            i += 3
+        if path:
+            changed.append(((int(added) if added.isdigit() else 0) + (int(deleted) if deleted.isdigit() else 0), path))
+    return [path for _, path in sorted(changed, key=lambda item: -item[0])]
 
 
 def ensure_plans_excluded(repo):
@@ -726,12 +747,13 @@ def run(args, cfg):
         return verdict, message
     approach += f"; fix rounds: {round_number}" + (f"; escalated to {round_target['model']}" if escalated else "")
     passed_clean = verdict == "PASS" and review["bugs"] == 0
+    # Recorded from the worktree, so anchors hash the branch's files; the store is shared with the main repo
     record_learning(
-        repo, info, "success" if passed_clean else "partial" if verdict == "PASS" else "failure",
+        worktree, info, "success" if passed_clean else "partial" if verdict == "PASS" else "failure",
         f"{info['model']} passed independent review ({review['reviewer']}); "
         f"{review['files']} files, {review['lines']} lines" if verdict == "PASS" else "none",
         review["first_confirmed"] or "none", approach, learned,
-        git(["diff", "--name-only", f"{args.base}...HEAD"], worktree).split())
+        most_changed_files(args.base, worktree))
     print(f"\npipeline done: {verdict} after {round_number} fix rounds{', bug-fix round' if bug_fix else ''}. Work is on branch {branch} in {worktree}; merge it when you are happy.")
     return verdict, f"branch {branch}, {round_number} fix rounds" + (", bug-fix round" if bug_fix else "")
 
