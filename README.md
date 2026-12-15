@@ -156,8 +156,8 @@ Default routes:
 | Size | First choice | Stand-in when its pool is low | Fallback |
 |---|---|---|---|
 | S, M | `agy` gemini-4-carbon-medium | `agy` claude-sonnet-5-5-medium | `claude` claude-sonnet-5-5 |
-| L | `agy` claude-sonnet-5-5-high | `agy` gemini-4-carbon-high | `claude` claude-sonnet-5-5 |
-| XL | `agy` claude-opus-5-5-high | `agy` gemini-4-neon-high | `claude` claude-opus-5-5 |
+| L | `agy` gemini-4-carbon-high | `agy` claude-sonnet-5-5-high | `claude` claude-sonnet-5-5 |
+| XL | `agy` gemini-4-neon-high | `agy` claude-opus-5-5-high | `claude` claude-opus-5-5 |
 
 ## Review and scoring
 
