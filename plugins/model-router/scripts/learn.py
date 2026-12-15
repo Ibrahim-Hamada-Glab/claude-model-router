@@ -40,6 +40,10 @@ LEARN_FILE = "learnings.jsonl"
 RECALL_LOG_FILE = "recall-log.jsonl"
 HIT_LOG_FILE = "hits.jsonl"
 PRUNE_MIN_RECALLS = 3
+INDEX_LIMIT = 10  # titles of records not shown, listed after a recall
+INDEX_SUMMARY_CHARS = 50
+MAX_ANCHOR_FILES = 5
+STALE_PENALTY = 0.5  # rank factor for a record whose anchored files changed after it was written
 EDIT_TOOLS = {"Edit", "Write", "NotebookEdit"}
 SCRATCH_MARKER = "/temp/claude/"  # session scratchpads live under %TEMP%/claude/<id>/
 ERROR_LOG = os.path.join(os.path.expanduser("~"), ".claude", "hooks", "state", "learn-errors.log")
@@ -52,7 +56,8 @@ STOP_REASON = (
     f'  python "{SELF}" add "<repo path>" --type <' + "|".join(TASK_TYPES) + "> "
     '--summary "<task, 1 line>" --approach "<what you did>" --outcome <success|partial|failure> '
     '--worked "<concrete thing that worked>" --failed "<concrete mistake/dead end, or none>" '
-    "--confidence <0-1> [--tags a,b] [--supersedes <id of a recalled record this replaces>]\n"
+    "--confidence <0-1> [--tags a,b] [--supersedes <id of a recalled record this replaces>] "
+    '[--why "<why it worked or failed, so a later task can tell if it still applies>"] [--files <files it is about>]\n'
     "Be concrete (file/pattern/command), each field <= 200 chars. If the task taught nothing reusable, "
     f'run: python "{SELF}" skip\n'
     "After add, ask me to confirm it: Confirm learning <id>? (yes/no)"
@@ -118,6 +123,14 @@ def live(records):
     return [r for r in records if r["id"] not in superseded]
 
 
+def is_stale(repo, r):
+    """True when a file the record is anchored to has a commit after the record was written."""
+    files = r.get("files")
+    if not files:
+        return False
+    return bool(git(repo, "log", "-1", "--format=%H", f"--since={r['ts']}", "--", *files))
+
+
 def cmd_add(a):
     if not 0 <= a.confidence <= 1:
         sys.exit("--confidence must be between 0 and 1")
@@ -138,6 +151,8 @@ def cmd_add(a):
         "tags": [t.strip() for t in (a.tags or "").split(",") if t.strip()],
         "supersedes_id": a.supersedes,
         "human_confirmed": False,
+        "why": clip(a.why) or None,
+        "files": [f.strip() for f in (a.files or "").split(",") if f.strip()][:MAX_ANCHOR_FILES],
     }
     with open(path, "a", encoding="utf-8", newline="\n") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -167,13 +182,20 @@ def cmd_recall(a):
     records = live(load(path))
     if a.type:
         records = [r for r in records if r["task_type"] == a.type]
-    ranked = sorted(records, key=lambda r: effective_confidence(r, now), reverse=True)
+    tags = {t.strip() for t in (a.tags or "").split(",") if t.strip()}
+    stale = {r["id"] for r in records if is_stale(a.repo, r)}
+
+    def rank(r):
+        """Tag overlap first, so a task gets the records about it; then confidence, halved when stale."""
+        score = effective_confidence(r, now) * (STALE_PENALTY if r["id"] in stale else 1)
+        return len(tags & set(r.get("tags") or [])), score
+
+    ranked = sorted(records, key=rank, reverse=True)
     top = ranked[:RECALL_LIMIT]
     if not any(r["outcome"] == "failure" for r in top):
         failure = next((r for r in ranked if r["outcome"] == "failure"), None)
         if failure:
             top = top[: RECALL_LIMIT - 1] + [failure]
-    tags = {t.strip() for t in (a.tags or "").split(",") if t.strip()}
     borrowed = sibling_matches(path, tags, a.type, now, RECALL_LIMIT - len(top)) if tags and len(top) < RECALL_LIMIT else []
     if not top and not borrowed:
         print("No learnings yet for this repo" + (f" ({a.type})." if a.type else "."))
@@ -186,8 +208,15 @@ def cmd_recall(a):
     for repo_name, r in entries:
         mark = " [confirmed]" if r.get("human_confirmed") else ""
         origin = f" [from {repo_name}]" if repo_name else ""
-        print(f"- {r['id']} {r['task_type']}/{r['outcome']}{mark}{origin}: {r['summary']}")
+        stale_mark = " [possibly stale: its files changed since]" if not repo_name and r["id"] in stale else ""
+        print(f"- {r['id']} {r['task_type']}/{r['outcome']}{mark}{stale_mark}{origin}: {r['summary']}")
         print(f"  worked: {r['what_worked']} | failed: {r['what_failed']}")
+        if r.get("why"):
+            print(f"  why: {r['why']}")
+    others = [r for r in ranked if r not in top][:INDEX_LIMIT]
+    if others:
+        print(f"Other records, not shown (full text in {path}): "
+              + "; ".join(f"{r['id']} {r['summary'][:INDEX_SUMMARY_CHARS]}" for r in others))
 
 
 def cmd_confirm(a):
@@ -321,6 +350,8 @@ def main():
     add.add_argument("--confidence", required=True, type=float)
     add.add_argument("--tags")
     add.add_argument("--supersedes")
+    add.add_argument("--why", help="why it worked or failed (<= 200 chars)")
+    add.add_argument("--files", help=f"comma list of repo files the record is about (first {MAX_ANCHOR_FILES} kept)")
     recall = sub.add_parser("recall")
     recall.add_argument("repo")
     recall.add_argument("--type", choices=TASK_TYPES)

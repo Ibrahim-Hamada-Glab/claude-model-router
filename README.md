@@ -240,7 +240,9 @@ See [dashboard/README.md](dashboard/README.md) for local development.
 ### Learnings dashboard
 
 The pipeline records one learning per run with the bundled `scripts/learn.py` (in each repo's `.learnings/`, kept out
-of git). To browse them across repos:
+of git). Recall ranks records by tag overlap with the task, then by confidence; it marks a record
+`[possibly stale]` (and ranks it lower) when a file in its `files` list has a commit after it was written, shows its
+optional `why`, and ends with one line listing the ids of records it did not show. To browse them across repos:
 
 ```powershell
 cd learnings-dashboard

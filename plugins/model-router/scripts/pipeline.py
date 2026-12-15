@@ -169,7 +169,7 @@ def learned_line(response):
     return None if not note or NO_LESSON_RE.match(note.strip(NO_LESSON_WRAP)) else note
 
 
-def record_learning(repo, info, outcome, worked, failed, approach, learned=None):
+def record_learning(repo, info, outcome, worked, failed, approach, learned=None, files=None):
     summary = f"{info['planned_size']} {info['work'] or 'task'} plan implemented by {info['model']} via pipeline"
     if learned:  # the implementer's own lesson is the reusable part; the run facts move to the approach
         summary, approach = learned, f"{summary}; {approach}"
@@ -177,7 +177,7 @@ def record_learning(repo, info, outcome, worked, failed, approach, learned=None)
     print(learn("add", str(repo), "--type", WORK_TO_TYPE.get(info["work"], "feature"),
                 "--summary", summary[:FIELD_LIMIT], "--approach", approach[:FIELD_LIMIT], "--outcome", outcome,
                 "--worked", worked[:FIELD_LIMIT], "--failed", failed[:FIELD_LIMIT], "--confidence", "0.6",
-                "--tags", tags))
+                "--tags", tags, *(["--files", ",".join(files)] if files else [])))
 
 
 def ensure_plans_excluded(repo):
@@ -730,7 +730,8 @@ def run(args, cfg):
         repo, info, "success" if passed_clean else "partial" if verdict == "PASS" else "failure",
         f"{info['model']} passed independent review ({review['reviewer']}); "
         f"{review['files']} files, {review['lines']} lines" if verdict == "PASS" else "none",
-        review["first_confirmed"] or "none", approach, learned)
+        review["first_confirmed"] or "none", approach, learned,
+        git(["diff", "--name-only", f"{args.base}...HEAD"], worktree).split())
     print(f"\npipeline done: {verdict} after {round_number} fix rounds{', bug-fix round' if bug_fix else ''}. Work is on branch {branch} in {worktree}; merge it when you are happy.")
     return verdict, f"branch {branch}, {round_number} fix rounds" + (", bug-fix round" if bug_fix else "")
 
