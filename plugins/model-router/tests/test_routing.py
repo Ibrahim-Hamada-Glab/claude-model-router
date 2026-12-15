@@ -1761,6 +1761,53 @@ class ContainerTests(unittest.TestCase):
         self.assertEqual("docker", runner.call_args_list[1].args[1][0])
         reset.assert_called_once_with(self.root, "abc")
 
+    def test_first_run_outage_retries_in_container_without_remembering(self):
+        plan = self.root / "repo" / ".plans" / "t.md"
+        plan.parent.mkdir(parents=True)
+        plan.write_text("# t\n\n## Effort\n- Size: M\n\n## Routing\n- Routed size: M\n- CLI: agy\n- Model: gemini-4-carbon-medium\n",
+                        encoding="utf-8")
+        (self.root / "repo-t").mkdir()
+        logs = self.root / "log"
+        logs.mkdir()
+        (logs / "cli-1.log").write_text("outage-run\nsafety gate run failed\n", encoding="utf-8")
+        denied = {"timeout": False, "returncode": 0, "stderr": "", "response": "denied", "seconds": 2, "tokens": 10,
+                  "data": {"denied_actions": ["cmd"], "conversation_id": "outage-run"}}
+        done = {**denied, "response": "done", "data": {}}
+        commit_counts = iter(["0", "1"])  # none after the host denial, one after the container run
+
+        def fake_git(args, cwd):
+            if args[:2] == ["rev-parse", "--show-toplevel"]:
+                return str(self.root / "repo")
+            if args[:2] == ["rev-parse", "--git-common-dir"]:
+                return str(self.root / "repo" / ".git")
+            if args[:2] == ["rev-list", "--count"]:
+                return next(commit_counts)
+            return ""
+
+        args = mock.Mock(plan=str(plan), base="master", dry_run=False, target=None)
+        routed = {"size": "M", "target": self.CONTAINER_CFG["routes"]["M"][0], "reasons": ["ok"]}
+        review = {"verdict": "PASS", "bugs": 0, "files": 1, "lines": 5, "reviewer": "claude", "first_confirmed": ""}
+        with mock.patch.object(container, "AGY_LOGS", logs), \
+                mock.patch.object(container, "host_auto_key", return_value="win32-26300|1.5.31"), \
+                mock.patch.object(pipeline, "git", side_effect=fake_git), \
+                mock.patch.object(pipeline, "doctor", return_value=([], [])), \
+                mock.patch.object(pipeline, "route_plan", return_value=routed), \
+                mock.patch.object(pipeline, "ensure_plans_excluded"), \
+                mock.patch.object(pipeline, "add_recalled_learnings"), \
+                mock.patch.object(pipeline, "add_memory_decisions"), \
+                mock.patch.object(pipeline.tips, "append_to_plan"), \
+                mock.patch.object(pipeline, "implementer_argv", return_value=["agy", "--mode", "auto"]), \
+                mock.patch.object(container, "docker_status", return_value=None), \
+                mock.patch.object(container, "commit_all", return_value=1), \
+                mock.patch.object(container, "stop"), \
+                mock.patch.object(pipeline, "run_implementer", side_effect=[denied, done]) as runner, \
+                mock.patch.object(pipeline, "run_review", return_value=review), \
+                mock.patch.object(pipeline, "record_learning"):
+            verdict, _ = pipeline.run(args, self.CONTAINER_CFG)
+            self.assertFalse(container.host_auto_denied())
+        self.assertEqual("PASS", verdict)
+        self.assertEqual("docker", runner.call_args_list[1].args[1][0])
+
     def test_docker_unavailable_falls_back_to_claude_unscored(self):
         plan = self.root / "repo" / ".plans" / "t.md"
         plan.parent.mkdir(parents=True)
