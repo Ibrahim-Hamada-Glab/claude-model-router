@@ -484,8 +484,7 @@ def fix_round(cfg, worktree, worktree_plan, target, round_number, base, kind="fa
                     commits = int(git(["rev-list", "--count", f"{head}..HEAD"], worktree).strip())
                     if setup_failure(run, commits) in container.AUTO_DENIAL_REASONS:
                         print(f"{label} {round_number}: agy host --mode auto denied ({last_line(run)}); "
-                              "remembering and retrying in container")
-                        container.remember_host_auto_denied()
+                              + container.note_host_auto_denial(run))
                         reset_worktree(worktree, head)
                         run = None
         if run is None:
@@ -648,8 +647,7 @@ def run(args, cfg):
                         commits = int(git(["rev-list", "--count", f"{args.base}..HEAD"], worktree).strip())
                         if setup_failure(run, commits) in container.AUTO_DENIAL_REASONS:
                             print(f"agy host --mode auto denied ({last_line(run)}); "
-                                  "remembering and retrying in container")
-                            container.remember_host_auto_denied()
+                                  + container.note_host_auto_denial(run))
                             reset_worktree(worktree, args.base)
                             run = None
             if run is None:

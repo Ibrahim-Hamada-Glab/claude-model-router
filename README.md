@@ -115,7 +115,7 @@ python plugins/model-router/scripts/route.py agy-login
 
 ### Gemini in a container
 
-On hosts where `agy`'s native sandbox is unavailable (such as Windows 10), headless `agy --mode auto` auto-denies shell commands. The pipeline tries host `agy --mode auto` first once; on permission denial it remembers that for the current OS build + `agy` version and runs `agy` (first run and fix rounds) inside a Docker container with `--dangerously-skip-permissions`, `--cap-drop ALL` and `no-new-privileges`.
+On hosts where `agy`'s native sandbox is unavailable (such as Windows 10), headless `agy --mode auto` auto-denies shell commands. The pipeline tries host `agy --mode auto` first once; on permission denial it remembers that for the current OS build + `agy` version (unless `agy`'s log shows its safety check was only temporarily unavailable, e.g. HTTP 503; then only this run moves) and runs `agy` (first run and fix rounds) inside a Docker container with `--dangerously-skip-permissions`, `--cap-drop ALL` and `no-new-privileges`.
 
 One-time setup:
 

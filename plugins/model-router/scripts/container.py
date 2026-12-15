@@ -20,6 +20,11 @@ HOST_AUTO_STATE = DATA / "agy-host-auto.json"
 # Only agy's own permission denial moves a run into the container; a denial by the user's pre-tool hook is a
 # safety rule and must never be bypassed by retrying with --dangerously-skip-permissions
 AUTO_DENIAL_REASONS = ("permission denied",)
+AGY_LOGS = Path.home() / ".gemini" / "antigravity-cli" / "log"
+# agy logs this when the model behind its auto-mode safety check cannot answer (e.g. HTTP 503); headless mode then
+# denies the command, although nothing on this machine forbids it
+SAFETY_CHECK_OUTAGE = "safety gate run failed"
+RECENT_LOGS = 20
 
 
 def host_auto_key():
@@ -58,6 +63,30 @@ def remember_host_auto_denied():
                                    encoding="utf-8", newline="")
     except OSError as error:
         print(f"warning: cannot write {HOST_AUTO_STATE}: {error}", file=sys.stderr)
+
+
+def safety_check_outage(run):
+    """True when agy's log of this run shows its safety check failing, so the denial is temporary."""
+    conversation = run["data"].get("conversation_id")
+    if not conversation:
+        return False
+    # Log names carry the start time, so the newest sort last
+    for log in sorted(AGY_LOGS.glob("cli-*.log"), reverse=True)[:RECENT_LOGS]:
+        try:
+            text = log.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if conversation in text and SAFETY_CHECK_OUTAGE in text:
+            return True
+    return False
+
+
+def note_host_auto_denial(run):
+    """Remember a real denial for this machine, never a temporary outage; returns what was done, for the progress line."""
+    if safety_check_outage(run):
+        return "agy's safety check was unavailable, so not remembering; retrying in container"
+    remember_host_auto_denied()
+    return "remembering and retrying in container"
 
 
 def _docker_check(args, failure_reason):

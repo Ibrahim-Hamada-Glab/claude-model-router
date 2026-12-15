@@ -1710,6 +1710,57 @@ class ContainerTests(unittest.TestCase):
         commit_all.assert_called_once()
         stop.assert_called_once_with("mr-agy-t-0")
 
+    def test_safety_check_outage_is_not_remembered_as_a_denial(self):
+        logs = self.root / "log"
+        logs.mkdir()
+        outage = "classifier.go:351] autorun: safety gate run failed, asking the user: HTTP 503: No capacity available"
+        (logs / "cli-20261215_121222.log").write_text(f"conversation outage-run\n{outage}\n", encoding="utf-8")
+        (logs / "cli-20261215_121715.log").write_text("conversation real-denial\nsoft-denying\n", encoding="utf-8")
+        with mock.patch.object(container, "AGY_LOGS", logs), \
+                mock.patch.object(container, "host_auto_key", return_value="win32-26300|1.5.31"):
+            note = container.note_host_auto_denial({"data": {"conversation_id": "outage-run"}})
+            self.assertIn("not remembering", note)
+            self.assertFalse(container.host_auto_denied())
+
+            # Another run's outage says nothing about this run's denial
+            container.note_host_auto_denial({"data": {"conversation_id": "real-denial"}})
+            self.assertTrue(container.host_auto_denied())
+
+    def test_denial_without_a_matching_log_is_remembered(self):
+        with mock.patch.object(container, "AGY_LOGS", self.root / "missing"), \
+                mock.patch.object(container, "host_auto_key", return_value="win32-26300|1.5.31"):
+            for data in ({"conversation_id": "x"}, {}):
+                container.HOST_AUTO_STATE.unlink(missing_ok=True)
+                container.note_host_auto_denial({"data": data})
+                self.assertTrue(container.host_auto_denied())
+
+    def test_fix_round_outage_retries_in_container_without_remembering(self):
+        plan = self.root / ".plans" / "feat.md"
+        plan.parent.mkdir()
+        plan.write_text("# feat\n", encoding="utf-8")
+        logs = self.root / "log"
+        logs.mkdir()
+        (logs / "cli-1.log").write_text("outage-run\nsafety gate run failed\n", encoding="utf-8")
+        denied = {"timeout": False, "returncode": 0, "stderr": "", "response": "denied", "seconds": 2, "tokens": 10,
+                  "data": {"denied_actions": ["cmd"], "conversation_id": "outage-run"}}
+        fixed = {**denied, "response": "fixed", "data": {}}
+        with mock.patch.object(container, "AGY_LOGS", logs), \
+                mock.patch.object(container, "host_auto_key", return_value="win32-26300|1.5.31"), \
+                mock.patch.object(pipeline, "git", side_effect=["abc", "0", "1"]), \
+                mock.patch.object(pipeline, "reset_worktree") as reset, \
+                mock.patch.object(pipeline, "implementer_argv", return_value=["agy", "--mode", "auto"]), \
+                mock.patch.object(container, "docker_status", return_value=None), \
+                mock.patch.object(container, "commit_all", return_value=1), \
+                mock.patch.object(container, "stop"), \
+                mock.patch.object(pipeline, "run_implementer", side_effect=[denied, fixed]) as runner, \
+                mock.patch.object(pipeline, "run_review", return_value={"verdict": "PASS"}):
+            result = pipeline.fix_round(self.CONTAINER_CFG, self.root, plan,
+                                        {"cli": "agy", "model": "gemini-4-carbon-medium"}, 1, "master")
+            self.assertFalse(container.host_auto_denied())
+        self.assertEqual("PASS", result["verdict"])
+        self.assertEqual("docker", runner.call_args_list[1].args[1][0])
+        reset.assert_called_once_with(self.root, "abc")
+
     def test_docker_unavailable_falls_back_to_claude_unscored(self):
         plan = self.root / "repo" / ".plans" / "t.md"
         plan.parent.mkdir(parents=True)
