@@ -129,6 +129,18 @@ def git_text(repo, *args):
                           errors="replace", check=True).stdout
 
 
+def on_disk_case(root, relative):
+    """The path as spelled on disk, so a miscased name typed on a case-insensitive file system
+    still matches git's listing; each part keeps its typed spelling when the folder lists no match."""
+    parts, folder = [], root
+    for part in relative.split("/"):
+        names = os.listdir(folder) if os.path.isdir(folder) else []
+        part = part if part in names else next((n for n in names if n.lower() == part.lower()), part)
+        parts.append(part)
+        folder = os.path.join(folder, part)
+    return "/".join(parts)
+
+
 def anchors_for(repo, files):
     """Content hash of each named repo file as it is now, keyed by its repo-relative path. Hashing the content
     (not the commit time) keeps a record fresh through its own later commit and squash or rebase merges.
@@ -138,7 +150,7 @@ def anchors_for(repo, files):
     for name in files:
         full = os.path.abspath(os.path.join(root, name))
         inside = os.path.normcase(full).startswith(os.path.normcase(root) + os.sep)
-        relative = os.path.relpath(full, root).replace(os.sep, "/") if inside else None
+        relative = on_disk_case(root, os.path.relpath(full, root).replace(os.sep, "/")) if inside else None
         if not inside or not os.path.isfile(full):
             print(f"warning: --files {name} is not a file in the repo; not anchored", file=sys.stderr)
         elif relative not in kept:
@@ -149,13 +161,17 @@ def anchors_for(repo, files):
     return dict(zip(kept, git_text(root, "hash-object", "--", *kept).split()))
 
 
+LEGACY_COMMIT_MARK = "@@"
+
+
 def stale_ids(repo, records):
     """Ids of records whose anchored files differ from (or are gone in) HEAD, from one git call.
     A git failure skips the check instead of breaking recall."""
     anchored = [r for r in records if r.get("anchors")]
-    if not anchored:
-        return set()
     try:
+        stale = legacy_stale_ids(repo, records)
+        if not anchored:
+            return stale
         tree = git_text(repo, "ls-tree", "-r", "-z", "--full-tree", "HEAD")
     except (subprocess.CalledProcessError, OSError) as e:
         print(f"warning: stale check skipped: {e}", file=sys.stderr)
@@ -164,7 +180,25 @@ def stale_ids(repo, records):
     for entry in filter(None, tree.split("\0")):
         meta, path = entry.split("\t", 1)
         current[path] = meta.split()[2]
-    return {r["id"] for r in anchored if any(current.get(p) != h for p, h in r["anchors"].items())}
+    return stale | {r["id"] for r in anchored if any(current.get(p) != h for p, h in r["anchors"].items())}
+
+
+def legacy_stale_ids(repo, records):
+    """Records from 0.27.0 name files without content hashes: stale when one of them has a commit after the record,
+    read from one git log call. Kept only for those records; new ones use anchors."""
+    legacy = [r for r in records if r.get("files") and not r.get("anchors")]
+    if not legacy:
+        return set()
+    since = min(r["ts"] for r in legacy)
+    log = git_text(repo, "log", f"--since={since}", f"--format={LEGACY_COMMIT_MARK}%ct", "--name-only", "HEAD")
+    last_change, when = {}, 0
+    for line in log.splitlines():
+        if line.startswith(LEGACY_COMMIT_MARK):
+            when = int(line[len(LEGACY_COMMIT_MARK):])
+        elif line:
+            last_change[line] = max(last_change.get(line, 0), when)
+    return {r["id"] for r in legacy
+            if any(last_change.get(f, 0) > datetime.datetime.fromisoformat(r["ts"]).timestamp() for f in r["files"])}
 
 
 def cmd_add(a):

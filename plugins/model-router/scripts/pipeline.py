@@ -28,6 +28,7 @@ import container  # noqa: E402
 import tips  # noqa: E402
 from notify import notify  # noqa: E402
 from review import MAX_FIX_ROUNDS, git, run_review  # noqa: E402
+from learn import MAX_ANCHOR_FILES  # noqa: E402
 # The user's post-commit review hook and the plugin's learn.py stop hook must do nothing inside implementer runs
 HEADLESS_ENV = {"CLAUDE_CODE_REVIEW_ACTIVE": "1", "MODEL_ROUTER_HEADLESS": "1"}
 from route import RUNNING, run_key_for_plan, write_run_status, LEARNINGS_HEADER, claude_env, doctor, load_config, parse_target, plan_info, record_score, repo_name, route_plan, set_routing_fields  # noqa: E402
@@ -177,7 +178,7 @@ def record_learning(repo, info, outcome, worked, failed, approach, learned=None,
     print(learn("add", str(repo), "--type", WORK_TO_TYPE.get(info["work"], "feature"),
                 "--summary", summary[:FIELD_LIMIT], "--approach", approach[:FIELD_LIMIT], "--outcome", outcome,
                 "--worked", worked[:FIELD_LIMIT], "--failed", failed[:FIELD_LIMIT], "--confidence", "0.6",
-                "--tags", tags, *(["--files", *files] if files else [])))
+                "--tags", tags, *(["--files", *files[:MAX_ANCHOR_FILES]] if files else [])))
 
 
 def most_changed_files(base, cwd):
@@ -279,10 +280,19 @@ def claude_tool_lines(event):
             for item in content if isinstance(item, dict) and item.get("type") == "tool_use"]
 
 
+STARTUP_USAGE_KEYS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+
+
+def startup_tokens(event):
+    """Context size of the first model call (system prompt, tools, CLAUDE.md, plan) from a Claude assistant event."""
+    usage = (event.get("message") or {}).get("usage") or {}
+    return sum(usage.get(key) or 0 for key in STARTUP_USAGE_KEYS) or None
+
+
 def read_output(stdout_lines):
     """Parse the CLI output: agy or Claude stream-json (one event per line, prints tool steps live) or one JSON object."""
     # Kept whole until a line parses as an event: a pretty-printed single JSON object needs every line for the fallback
-    lines, data = [], {}
+    lines, data, startup = [], {}, None
     for line in stdout_lines:
         lines.append(line)
         try:
@@ -300,6 +310,7 @@ def read_output(stdout_lines):
         elif event.get("event") == "result":
             data = event.get("result") or {}
         elif event.get("type") == "assistant":
+            startup = startup or startup_tokens(event)
             for progress in claude_tool_lines(event):
                 print(progress, flush=True)
         elif event.get("type") == "result":
@@ -310,7 +321,10 @@ def read_output(stdout_lines):
             data = json.loads(stdout)
         except json.JSONDecodeError:
             data = {}
-    return stdout, data if isinstance(data, dict) else {}
+    data = data if isinstance(data, dict) else {}
+    if startup:
+        data["startup_tokens"] = startup
+    return stdout, data
 
 
 # Windows process rights needed to put the model in a job object
@@ -432,6 +446,7 @@ def run_implementer(cfg, argv, worktree, env=None):
         "data": data,
         "seconds": data.get("duration_seconds") or (data.get("duration_ms") or 0) / 1000 or None,
         "tokens": usage.get("total_tokens") or (usage.get("input_tokens", 0) + usage.get("output_tokens", 0)) or None,
+        "startup_tokens": data.get("startup_tokens"),
     }
 
 
@@ -694,7 +709,8 @@ def run(args, cfg):
                             f"{cfg['pipeline']['timeoutSeconds']}s on this plan", approach)
             sys.exit(f"implementer timed out after {cfg['pipeline']['timeoutSeconds']}s; worktree kept at {worktree}")
         set_routing_fields(worktree_plan, {"Duration": round(run["seconds"]) if run["seconds"] else "-",
-                                           "Tokens": run["tokens"] or "-"})
+                                           "Tokens": run["tokens"] or "-",
+                                           "Startup tokens": run.get("startup_tokens") or "-"})
         commits = int(git(["rev-list", "--count", f"{args.base}..HEAD"], worktree).strip())
         problem = setup_failure(run, commits)
         if problem:

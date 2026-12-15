@@ -10,8 +10,8 @@ description: Use when a task spans more than ~2 files and will be implemented by
 3. Plan format (concrete, no vague steps; the implementer has no access to this conversation):
    - **Goal**: one sentence.
    - **Base**: branch/commit the work starts from, and the branch name to create.
-   - **Files**: each file to create/modify, with what changes (method names, signatures, fields).
-   - **Reuse**: existing helpers/patterns to use, with file paths. Say what NOT to create.
+   - **Files**: each file to create/modify, with what changes (method names, signatures, fields). For an existing file, give the spot as `path:line Symbol` (e.g. `src/TokenService.cs:84 RefreshAsync`) so the implementer goes there instead of searching.
+   - **Reuse**: existing helpers/patterns to use, as `path:line Symbol`. Say what NOT to create.
      When a step says to keep or copy existing behavior ("same as the old method"), first search the files being changed for other code that already does the same lookup or mapping (e.g. a dedupe helper, a "name or Unknown" fallback, a shared loader). List those helpers here and tell the implementer to use them instead of copying the old lines, since old code can carry bugs that newer code in the same file already handles.
    - **Steps**: ordered, small, each one buildable. Step 1 is always `python "<L>" recall "<repo>" --tags <2-4 task tags>`; the last step before committing is `python "<L>" add ... --why "<reason>" --files <changed file> <changed file>` (or `skip`) for this task. `<L>` is the absolute path of this plugin's `scripts/learn.py` (`${CLAUDE_PLUGIN_ROOT}/scripts/learn.py`, resolved), because the implementer runs outside the plugin.
    - Do not add a plugin version bump to the plan; `route.py land` bumps it.

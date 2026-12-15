@@ -161,6 +161,7 @@ def plan_info(text):
         "cli": field(routing, "CLI"),
         "duration_s": number(field(routing, "Duration")),
         "tokens": number(field(routing, "Tokens")),
+        "startup_tokens": number(field(routing, "Startup tokens")),
         "review_tokens": number(field(routing, "Review tokens")),
         "route_kind": field_line(routing, "Route kind"),
         "routed_at": field_line(routing, "Routed at"),
@@ -414,7 +415,7 @@ def route_plan(plan, cfg, escalate=False, forced=None, dial=None):
                               "Why": "; ".join(reasons), "Command": f"`{command}`",
                               "Route kind": "+".join(kinds) or "primary",
                               "Routed at": datetime.now().isoformat(timespec="seconds"),
-                              "Duration": "-", "Tokens": "-", "Review tokens": "-"})
+                              "Duration": "-", "Tokens": "-", "Startup tokens": "-", "Review tokens": "-"})
     return {"size": size, "target": target, "reasons": reasons, "command": command}
 
 
@@ -527,7 +528,7 @@ def record_score(plan, result, rounds, bugs, cfg, files=None, lines=None, review
               "planned_size": info["planned_size"], "model": info["model"], "cli": info["cli"],
               "work": info["work"], "tags": info["tags"], "result": result, "rounds": rounds, "bugs": bugs,
               "score": round(score, 2), "files_changed": files, "lines_changed": lines,
-              "duration_s": info["duration_s"], "tokens": info["tokens"], "repo": repo_name(plan),
+              "duration_s": info["duration_s"], "tokens": info["tokens"], "startup_tokens": info["startup_tokens"], "repo": repo_name(plan),
               "route_kind": info["route_kind"], "routed_at": info["routed_at"],
               "verdict_at": datetime.now().isoformat(timespec="seconds"), **(review or {})}
     DATA.mkdir(parents=True, exist_ok=True)
@@ -553,7 +554,8 @@ def model_rows(records, cfg):
         rows.append({"size": size, "model": model, "work": work, "n": len(group),
                      "score": weighted_average(group, cfg),
                      "minutes": duration / 60 if duration is not None else None,
-                     "tokens": mean([r.get("tokens") for r in group])})
+                     "tokens": mean([r.get("tokens") for r in group]),
+                     "startup_tokens": mean([r.get("startup_tokens") for r in group])})
     return rows
 
 
@@ -664,10 +666,11 @@ def cmd_stats(args, cfg):
     if not records:
         print("no scores yet")
         return
-    print("size model                        work         n  score  min   tokens")
+    print("size model                        work         n  score  min   tokens   startup")
     for row in model_rows(records, cfg):
         print(f"{row['size']:4} {row['model']:28} {row['work']:11} {row['n']:3}  {fmt(row['score'])}  "
-              f"{fmt(row['minutes'], '{:.0f}'):4}  {fmt(row['tokens'], '{:.0f}')}")
+              f"{fmt(row['minutes'], '{:.0f}'):4}  {fmt(row['tokens'], '{:.0f}'):7}  "
+              f"{fmt(row['startup_tokens'], '{:.0f}')}")
     calibration = calibration_rows(records, cfg)
     if calibration:
         print("\nplanner calibration (planned size -> actual)")
